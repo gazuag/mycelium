@@ -182,7 +182,6 @@ The current packet families and their payload contracts are:
 | `POST_REQUEST` | Optional `since` timestamp, `limit` (1–200), `after` cursor (`created_at`, `object_id`), and `requestId` (at most 128 characters) |
 | `FIND` | `requested_objects`, `object_id`, `requestId`, `ttl`, and `expiresAt`; optional query filters include object type, author, recipient, time bounds, cursor, limit, order, and author-connected status |
 | `FIND_RESPONSE` | `objects`, `object_id`, `requestId`; optional `object`, `origin`, `expiresAt`, `complete`, `pagination_supported`, and `has_more` |
-| `PEER_LIST_REQUEST`, `PEER_LIST_RESPONSE` | `requestId`; peer lists are connection-local gossip, not server registration state |
 | `DISCOVERY_PUBLISH` | `object`: a publishable signed public object; the server stores discovery data only |
 | `DISCOVERY_GET`, `DISCOVERY_RESULT` | `requestId` plus discovery query/result fields; responses are correlated to a request |
 | `PEER_POOL_GET`, `PEER_POOL_RESULT` | `requestId` and peer-list result fields; suggestions do not establish or authorize a connection |

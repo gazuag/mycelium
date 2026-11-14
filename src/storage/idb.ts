@@ -5,7 +5,7 @@ import type { InboxBackfillState } from '../object-layer/inbox-sync';
 import type { FeedCursor } from '../object-layer/types';
 
 const DB_NAME = 'mycelium_p2p';
-const DB_VERSION = 11;
+const DB_VERSION = 12;
 const IDENTITY_STORE = 'identity';
 const CONTACT_STORE = 'contacts';
 export const PEER_METADATA_STATE_STORE = 'peer_metadata_state';
@@ -16,7 +16,6 @@ const FEED_CURSOR_STORE = 'feed_cursors';
 export const PEER_CONNECTION_OBSERVATION_STORE = 'peer_connection_observations';
 export const FIND_FORWARDING_OBSERVATION_STORE = 'find_forwarding_observations';
 export const OBJECT_SUPPLY_OBSERVATION_STORE = 'object_supply_observations';
-export const PEER_CANDIDATE_STORE = 'peer_candidates';
 let identityLoadPromise: Promise<CompleteLocalIdentityRecord | null> | null = null;
 
 interface InboxCursorRecord {
@@ -150,10 +149,8 @@ export async function openDatabase() {
           store.createIndex('expires_at', 'expires_at');
         }
       }
-      if (!db.objectStoreNames.contains(PEER_CANDIDATE_STORE)) {
-        const store = db.createObjectStore(PEER_CANDIDATE_STORE, { keyPath: 'peerId' });
-        store.createIndex('lastSeenAt', 'lastSeenAt');
-      }
+      // Remove the obsolete v10 peer-candidate store without touching other data.
+      if (db.objectStoreNames.contains('peer_candidates')) db.deleteObjectStore('peer_candidates');
       if (event.oldVersion < 11) {
         const identityStore = request.transaction!.objectStore(IDENTITY_STORE);
         const cursorRequest = identityStore.openCursor();
@@ -844,8 +841,7 @@ export async function clearAllLocalData() {
         PEER_METADATA_STATE_STORE,
         PEER_CONNECTION_OBSERVATION_STORE,
         FIND_FORWARDING_OBSERVATION_STORE,
-        OBJECT_SUPPLY_OBSERVATION_STORE,
-        PEER_CANDIDATE_STORE
+        OBJECT_SUPPLY_OBSERVATION_STORE
       ],
       'readwrite'
     );
@@ -860,8 +856,7 @@ export async function clearAllLocalData() {
       tx.objectStore(PEER_METADATA_STATE_STORE),
       tx.objectStore(PEER_CONNECTION_OBSERVATION_STORE),
       tx.objectStore(FIND_FORWARDING_OBSERVATION_STORE),
-      tx.objectStore(OBJECT_SUPPLY_OBSERVATION_STORE),
-      tx.objectStore(PEER_CANDIDATE_STORE)
+      tx.objectStore(OBJECT_SUPPLY_OBSERVATION_STORE)
     ];
 
     stores.forEach((store) => store.clear());

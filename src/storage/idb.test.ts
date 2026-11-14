@@ -1,6 +1,6 @@
 import 'fake-indexeddb/auto';
 import { beforeAll, describe, expect, it, vi } from 'vitest';
-import { acceptPeerMetadata, clearAllLocalData, clearContactWebPushCapabilityIfMatches, deleteContact, identityBackupFields, loadContacts, loadCurrentIdentityBackupFields, loadFeedCursor, loadInboxBackfillState, loadInboxCursor, nextLocalMetadataSequence, openDatabase, parseIdentityMetadataSequence, PEER_CANDIDATE_STORE, PEER_METADATA_STATE_STORE, saveContact, saveFeedCursor, saveInboxBackfillState, saveInboxCursor, saveIdentity } from './idb';
+import { acceptPeerMetadata, clearAllLocalData, clearContactWebPushCapabilityIfMatches, deleteContact, identityBackupFields, loadContacts, loadCurrentIdentityBackupFields, loadFeedCursor, loadInboxBackfillState, loadInboxCursor, nextLocalMetadataSequence, openDatabase, parseIdentityMetadataSequence, PEER_METADATA_STATE_STORE, saveContact, saveFeedCursor, saveInboxBackfillState, saveInboxCursor, saveIdentity } from './idb';
 import type { FeedCursor } from '../object-layer/types';
 
 const DATABASE_NAME = 'mycelium_p2p';
@@ -27,7 +27,7 @@ function deleteDatabase(): Promise<void> {
   });
 }
 
-function seedDatabase(version: 5 | 6 | 7 | 8 | 9 | 10): Promise<void> {
+function seedDatabase(version: 5 | 6 | 7 | 8 | 9 | 10 | 11): Promise<void> {
   return new Promise((resolve, reject) => {
     const request = indexedDB.open(DATABASE_NAME, version);
     request.onupgradeneeded = () => {
@@ -53,6 +53,7 @@ function seedDatabase(version: 5 | 6 | 7 | 8 | 9 | 10): Promise<void> {
         }
       }
       if (version >= 10) db.createObjectStore('peer_candidates', { keyPath: 'peerId' }).createIndex('lastSeenAt', 'lastSeenAt');
+      if (version >= 11) db.createObjectStore(PEER_METADATA_STATE_STORE, { keyPath: 'publicKey' });
     };
     request.onerror = () => reject(request.error);
     request.onsuccess = () => {
@@ -61,9 +62,19 @@ function seedDatabase(version: 5 | 6 | 7 | 8 | 9 | 10): Promise<void> {
         ...PRESERVED_STORES.filter((storeName) => storeName !== 'peer_metadata_state'),
         ...REMOVED_STORES,
         ...(version >= 8 ? ['feed_cursors'] : []),
-        ...(version >= 10 ? ['peer_candidates'] : [])
+        ...(version >= 9 ? [
+          'peer_connection_observations',
+          'find_forwarding_observations',
+          'object_supply_observations'
+        ] : []),
+        ...(version >= 10 ? ['peer_candidates'] : []),
+        ...(version >= 11 ? [PEER_METADATA_STATE_STORE] : [])
       ], 'readwrite');
-      tx.objectStore('identity').put({ key: 'local', publicKey: 'preserved-key' });
+      tx.objectStore('identity').put({
+        key: 'local',
+        publicKey: 'preserved-key',
+        ...(version >= 11 ? { metadataSequence: 0 } : {})
+      });
       tx.objectStore('contacts').put({
         publicKey: 'preserved-contact',
         fingerprint: 'aa:bb:cc:dd:ee:ff:00:11',
@@ -83,6 +94,25 @@ function seedDatabase(version: 5 | 6 | 7 | 8 | 9 | 10): Promise<void> {
       });
       tx.objectStore('message_queue').put({ id: 'old-queue', text: 'legacy plaintext' });
       tx.objectStore('direct_chat_messages').put({ id: 'old-chat', text: 'legacy plaintext' });
+      if (version >= 9) {
+        for (const storeName of [
+          'peer_connection_observations',
+          'find_forwarding_observations',
+          'object_supply_observations'
+        ]) {
+          tx.objectStore(storeName).put({ id: `preserved-${storeName}`, expires_at: '2027-01-01T00:00:00.000Z' });
+        }
+      }
+      if (version >= 10) {
+        tx.objectStore('peer_candidates').put({ peerId: 'legacy-candidate', lastSeenAt: '2026-10-04T10:00:00.000Z' });
+      }
+      if (version >= 11) {
+        tx.objectStore(PEER_METADATA_STATE_STORE).put({
+          publicKey: 'preserved-metadata-key',
+          fingerprint: 'preserved-metadata-fingerprint',
+          highestSequence: 4
+        });
+      }
       tx.oncomplete = () => {
         db.close();
         resolve();
@@ -106,12 +136,12 @@ async function expectUpgradedDatabase(version: 5 | 6 | 7 | 8 | 9 | 10): Promise<
   await seedDatabase(version);
   const db = await openDatabase();
 
-  expect(db.version).toBe(11);
+  expect(db.version).toBe(12);
   expect(db.objectStoreNames.contains('feed_cursors')).toBe(true);
   expect(db.objectStoreNames.contains('peer_connection_observations')).toBe(true);
   expect(db.objectStoreNames.contains('find_forwarding_observations')).toBe(true);
   expect(db.objectStoreNames.contains('object_supply_observations')).toBe(true);
-  expect(db.objectStoreNames.contains(PEER_CANDIDATE_STORE)).toBe(true);
+  expect(db.objectStoreNames.contains('peer_candidates')).toBe(false);
   expect(db.objectStoreNames.contains(PEER_METADATA_STATE_STORE)).toBe(true);
   for (const storeName of PRESERVED_STORES) expect(db.objectStoreNames.contains(storeName)).toBe(true);
   for (const storeName of REMOVED_STORES) expect(db.objectStoreNames.contains(storeName)).toBe(false);
@@ -134,6 +164,16 @@ async function expectUpgradedDatabase(version: 5 | 6 | 7 | 8 | 9 | 10): Promise<
   await expect(readRecord(db, 'inbox_cursors', 'preserved-identity')).resolves.toMatchObject({
     cursor: '2026-10-04T10:00:00.000Z'
   });
+  if (version >= 9) {
+    await expect(readRecord(db, 'peer_connection_observations', 'preserved-peer_connection_observations')).resolves.toBeDefined();
+    await expect(readRecord(db, 'find_forwarding_observations', 'preserved-find_forwarding_observations')).resolves.toBeDefined();
+    await expect(readRecord(db, 'object_supply_observations', 'preserved-object_supply_observations')).resolves.toBeDefined();
+  }
+  if (version >= 11) {
+    await expect(readRecord(db, PEER_METADATA_STATE_STORE, 'preserved-metadata-key')).resolves.toMatchObject({
+      highestSequence: 4
+    });
+  }
   db.close();
 }
 
@@ -198,17 +238,41 @@ describe('inbox cursor IndexedDB persistence', () => {
     await expectUpgradedDatabase(10);
   });
 
-  it('creates a fresh version 11 database with candidate, metadata, and observation stores', async () => {
+  it('upgrades version 11 by deleting candidates and preserving unrelated data', async () => {
+    await deleteDatabase();
+    await seedDatabase(11);
+    const db = await openDatabase();
+
+    expect(db.version).toBe(12);
+    expect(db.objectStoreNames.contains('peer_candidates')).toBe(false);
+    await expect(readRecord(db, 'identity', 'local')).resolves.toMatchObject({
+      publicKey: 'preserved-key',
+      metadataSequence: 0
+    });
+    await expect(readRecord(db, 'contacts', 'preserved-contact')).resolves.toMatchObject({
+      displayName: 'Preserved contact'
+    });
+    await expect(readRecord(db, 'profiles', 'preserved-author')).resolves.toBeDefined();
+    await expect(readRecord(db, PEER_METADATA_STATE_STORE, 'preserved-metadata-key')).resolves.toMatchObject({
+      highestSequence: 4
+    });
+    await expect(readRecord(db, 'peer_connection_observations', 'preserved-peer_connection_observations')).resolves.toBeDefined();
+    await expect(readRecord(db, 'find_forwarding_observations', 'preserved-find_forwarding_observations')).resolves.toBeDefined();
+    await expect(readRecord(db, 'object_supply_observations', 'preserved-object_supply_observations')).resolves.toBeDefined();
+    db.close();
+  });
+
+  it('creates a fresh version 12 database with metadata and observation stores but no candidate store', async () => {
     await deleteDatabase();
     const db = await openDatabase();
 
-    expect(db.version).toBe(11);
+    expect(db.version).toBe(12);
     expect(db.objectStoreNames.contains('inbox_cursors')).toBe(true);
     expect(db.objectStoreNames.contains('feed_cursors')).toBe(true);
     expect(db.objectStoreNames.contains('peer_connection_observations')).toBe(true);
     expect(db.objectStoreNames.contains('find_forwarding_observations')).toBe(true);
     expect(db.objectStoreNames.contains('object_supply_observations')).toBe(true);
-    expect(db.objectStoreNames.contains(PEER_CANDIDATE_STORE)).toBe(true);
+    expect(db.objectStoreNames.contains('peer_candidates')).toBe(false);
     expect(db.objectStoreNames.contains(PEER_METADATA_STATE_STORE)).toBe(true);
     for (const storeName of REMOVED_STORES) expect(db.objectStoreNames.contains(storeName)).toBe(false);
     db.close();
@@ -269,7 +333,7 @@ describe('inbox cursor IndexedDB persistence', () => {
 
   it('persists lastReadAt through saveContact and loadContacts without a version bump', async () => {
     const db = await openDatabase();
-    expect(db.version).toBe(11);
+    expect(db.version).toBe(12);
     db.close();
 
     await saveContact({
@@ -915,8 +979,7 @@ describe('inbox cursor IndexedDB persistence', () => {
       'feed_cursors',
       'peer_connection_observations',
       'find_forwarding_observations',
-      'object_supply_observations',
-      PEER_CANDIDATE_STORE
+      'object_supply_observations'
     ], 'readwrite');
     tx.objectStore('identity').put({ key: 'local', publicKey: 'key' });
     tx.objectStore('contacts').put({ publicKey: 'contact' });
@@ -929,7 +992,6 @@ describe('inbox cursor IndexedDB persistence', () => {
       object_id: 'a'.repeat(64),
       updated_at: '2026-10-04T10:00:00.000Z'
     });
-    tx.objectStore(PEER_CANDIDATE_STORE).put({ peerId: 'clear-candidate' });
     tx.objectStore(PEER_METADATA_STATE_STORE).put({
       publicKey: 'clear-metadata-peer',
       fingerprint: 'clear-metadata-fingerprint',
@@ -961,13 +1023,11 @@ describe('inbox cursor IndexedDB persistence', () => {
     await expect(readRecord(clearedDb, 'profiles', 'author')).resolves.toBeUndefined();
     await expect(readRecord(clearedDb, 'discovery_interactions', 'interaction')).resolves.toBeUndefined();
     await expect(readRecord(clearedDb, 'feed_cursors', 'clear-identity|clear-peer')).resolves.toBeUndefined();
-    await expect(readRecord(clearedDb, PEER_CANDIDATE_STORE, 'clear-candidate')).resolves.toBeUndefined();
     await expect(readRecord(clearedDb, PEER_METADATA_STATE_STORE, 'clear-metadata-peer')).resolves.toBeUndefined();
     for (const storeName of [
       'peer_connection_observations',
       'find_forwarding_observations',
-      'object_supply_observations',
-      PEER_CANDIDATE_STORE
+      'object_supply_observations'
     ]) {
       await expect(readRecord(clearedDb, storeName, 'clear-me')).resolves.toBeUndefined();
     }
@@ -987,7 +1047,7 @@ describe('inbox cursor IndexedDB persistence', () => {
     expect(close).toHaveBeenCalledOnce();
     expect(() => first.transaction('contacts', 'readonly')).toThrow();
     const reopened = await openDatabase();
-    expect(reopened.version).toBe(11);
+    expect(reopened.version).toBe(12);
     reopened.close();
   });
 
@@ -1008,7 +1068,7 @@ describe('inbox cursor IndexedDB persistence', () => {
     staleConnection.close();
     const upgraded = await upgrade;
 
-    expect(upgraded.version).toBe(11);
+    expect(upgraded.version).toBe(12);
     expect(upgraded.objectStoreNames.contains('inbox_cursors')).toBe(true);
     upgraded.close();
     warning.mockRestore();

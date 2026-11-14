@@ -28,7 +28,6 @@ import {
   recordValidatedObjectSupply,
   type PeerIdentityEvidence
 } from './p2p/local-observations';
-import { createPeerCandidateIntake } from './p2p/peer-candidates';
 import { wrapFindTransport } from './object-layer/find-transport-adapter';
 import { collectFindResults } from './object-layer/find-client';
 import { createDmEvents } from './object-layer/dm-events';
@@ -2822,12 +2821,6 @@ function App() {
       undefined,
       (peer, packet) => {
         objectTransportRef.current?.handlePacket(peer, packet);
-      },
-      {
-        getConnectedPeerIds: () => objectTransportRef.current?.connectedPeers() ?? [],
-        onPeerList: createPeerCandidateIntake(identity.id, (sourcePeerId, error) => {
-          addLog(`Failed to store gossip peer candidates from ${sourcePeerId}: ${error instanceof Error ? error.message : String(error)}`);
-        })
       },
       (peer, requestId) => {
         if (!isCurrentManager(peer)) return;
