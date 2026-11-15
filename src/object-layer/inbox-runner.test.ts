@@ -103,6 +103,7 @@ function createRunner(options: {
   saveCursor?: (identityKey: string, cursor: string) => Promise<unknown>;
   saveBackfillState?: (identityKey: string, state: InboxBackfillState | null) => Promise<unknown>;
   onStored?: (objects: DistributedObject[]) => void | Promise<void>;
+  onStoredObject?: (peerId: string, object: DistributedObject) => void;
 } = {}) {
   const loadCursor = vi.fn(async () => options.cursor ?? null);
   const saveCursor = options.saveCursor ?? vi.fn(async () => undefined);
@@ -125,12 +126,38 @@ function createRunner(options: {
     loadBackfillState,
     saveBackfillState,
     onStored: options.onStored,
+    onStoredObject: options.onStoredObject,
     now: () => NOW
   });
   return { ...runner, loadCursor, saveCursor, loadBackfillState, saveBackfillState, transport };
 }
 
 describe('inbox runner', () => {
+  it('attributes only newly stored inbox objects to their directly supplying peer', async () => {
+    const object = await createInboxObject('stored-supply');
+    const onStoredObject = vi.fn();
+    const runner = createRunner({ objects: [object], onStoredObject });
+
+    await runner.syncOnce();
+
+    expect(onStoredObject).toHaveBeenCalledOnce();
+    expect(onStoredObject).toHaveBeenCalledWith('peer-a', object);
+  });
+
+  it('does not attribute an object that was already stored', async () => {
+    const object = await createInboxObject('duplicate-supply');
+    const onStoredObject = vi.fn();
+    const runner = createRunner({
+      objects: [object],
+      put: async () => false,
+      onStoredObject
+    });
+
+    await runner.syncOnce();
+
+    expect(onStoredObject).not.toHaveBeenCalled();
+  });
+
   it('passes the loaded cursor to syncInbox and treats null as a full pull', async () => {
     const object = await createInboxObject('full-pull');
     const fullPull = createRunner({ objects: [object] });

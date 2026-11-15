@@ -18,6 +18,8 @@ describe('SettingsPage', () => {
         discoveryEndpoint="https://discovery.example"
         connectionStatus="connected"
         signallingStatus="connected"
+        serverUseMode="server-assisted"
+        onSaveServerUseMode={vi.fn(() => true)}
         connectedPeers={1}
         syncStatus="synced"
         recommendationFrequency={2}
@@ -42,6 +44,10 @@ describe('SettingsPage', () => {
     );
 
     expect(markup).toContain('<h3>Settings</h3>');
+    expect(markup).toContain('<h3 id="connection-mode-heading">Connection mode</h3>');
+    expect(markup).toContain('name="server-use-mode" checked="" value="server-assisted"');
+    expect(markup).toContain('>Server-assisted (default)</span>');
+    expect(markup).toContain('>Peer-only (testing)</span>');
     expect(markup).toContain('<h3 id="post-publishing-settings-heading">Post publishing</h3>');
     expect(markup).toContain('>Publish to discovery</span>');
     expect(markup).toContain('<h3 id="web-push-settings-heading">Web Push</h3>');

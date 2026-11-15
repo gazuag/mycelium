@@ -6,6 +6,7 @@ import {
   verifyEncryptionKeyBinding
 } from './dm-crypto';
 import { validateIdentityObject, type IdentityObject } from '../object-layer/identity-object';
+import { isObjectExpired } from '../object-layer/envelope';
 import { isPeerFingerprint } from '../p2p/protocol';
 import type { PeerSignalMessage } from '../p2p/signalling';
 
@@ -130,6 +131,7 @@ export async function createPeerSignalEnvelope(
 
   const senderIdentity = await validatePublicIdentity(sender.identityObject);
   const recipientIdentity = await validatePublicIdentity(recipient.identityObject);
+  await validateLocalEncryptionKeyPair(sender.encryptionPrivateKey, senderIdentity.encryptionPublicKey);
   const message: PeerSignalMessage = {
     type: signalType,
     from: senderIdentity.fingerprint,
@@ -210,6 +212,7 @@ export async function openPeerSignalEnvelope(
 
   const recipientIdentity = await validatePublicIdentity(recipient.identityObject);
   const senderIdentity = await validatePublicIdentity(expectedSender.identityObject);
+  await validateLocalEncryptionKeyPair(recipient.encryptionPrivateKey, recipientIdentity.encryptionPublicKey);
   if (envelope.origin !== senderIdentity.fingerprint) {
     throw new PeerSignalEnvelopeError('Peer signal sender does not match expected identity');
   }
@@ -413,13 +416,22 @@ function validateEnvelopeShape(value: unknown): PeerSignalEnvelope {
   return envelope;
 }
 
+export function isPeerSignalEnvelope(value: unknown): value is PeerSignalEnvelope {
+  try {
+    validateEnvelopeShape(value);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 async function validatePublicIdentity(identityObject: IdentityObject): Promise<{
   fingerprint: string;
   publicKey: string;
   encryptionPublicKey: string;
   encryptionKeyBinding: EncryptionKeyBinding;
 }> {
-  if (!(await validateIdentityObject(identityObject))) {
+  if (isObjectExpired(identityObject) || !(await validateIdentityObject(identityObject))) {
     throw new PeerSignalEnvelopeError('Peer signal identity object is invalid');
   }
   const publicKey = identityObject.author;
@@ -433,6 +445,21 @@ async function validatePublicIdentity(identityObject: IdentityObject): Promise<{
     throw new PeerSignalEnvelopeError('Peer signal identity key binding is invalid');
   }
   return { fingerprint, publicKey, encryptionPublicKey, encryptionKeyBinding };
+}
+
+async function validateLocalEncryptionKeyPair(
+  privateKeyBase64: string,
+  expectedPublicKeyBase64: string
+): Promise<void> {
+  const privateKey = await importEncryptionPrivateKey(privateKeyBase64);
+  const publicKey = await importEncryptionPublicKey(expectedPublicKeyBase64);
+  const [privateJwk, publicJwk] = await Promise.all([
+    crypto.subtle.exportKey('jwk', privateKey),
+    crypto.subtle.exportKey('jwk', publicKey)
+  ]);
+  if (!privateJwk.x || !privateJwk.y || privateJwk.x !== publicJwk.x || privateJwk.y !== publicJwk.y) {
+    throw new PeerSignalEnvelopeError('Local peer signal encryption key does not match identity');
+  }
 }
 
 async function derivePeerSignalKey(

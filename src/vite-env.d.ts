@@ -9,6 +9,8 @@ interface MyceliumE2ETestAPI {
     identityId: string;
     connectedPeers: string[];
     signallingStatus: string;
+    serverUseMode: 'server-assisted' | 'peer-only';
+    activePeerAttemptIds: string[];
     followingPeerIds: string[];
     contacts: Array<{ peerId: string; followed: boolean; follower: boolean }>;
     logs: string[];
@@ -23,6 +25,8 @@ interface MyceliumE2ETestAPI {
   }>;
   followPeer(peerId: string, followed: boolean): Promise<void>;
   identityProfiles(): Promise<Array<{ peerId: string; author: string; objectId: string }>>;
+  identityProfile(peerId: string): Promise<unknown>;
+  cacheIdentityProfile(profile: unknown, peerId: string): Promise<void>;
   findIdentityProfiles(peerId: string, authorConnected?: boolean, ttl?: number): Promise<{
     responderPeerId: string;
     requestId: string;

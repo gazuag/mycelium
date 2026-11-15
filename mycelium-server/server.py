@@ -21,7 +21,7 @@ from cryptography.hazmat.primitives.asymmetric import ec, utils
 import websockets
 from websockets.server import WebSocketServerProtocol
 
-from protocol import PEER_ID_PATTERN, validate_signal_message
+from protocol import PEER_ID_PATTERN, validate_encrypted_signal_message, validate_signal_message
 
 logging.basicConfig(level=logging.INFO, format='[%(asctime)s] %(message)s')
 
@@ -907,6 +907,24 @@ async def handle_client(websocket: WebSocketServerProtocol) -> None:
                 else:
                     queue_signal(target, raw_message)
                     logging.info('Target %s not connected; queued %s', target, msg_type)
+                continue
+
+            if msg_type == 'encrypted-signal':
+                if not validate_encrypted_signal_message(message):
+                    logging.warning('Rejected malformed encrypted signalling message')
+                    continue
+                target = normalize_client_id(message.get('to'))
+                sender = normalize_client_id(message.get('from'))
+                if not client_id or sender != client_id:
+                    logging.warning('Rejected encrypted signalling message with unregistered sender')
+                    continue
+                recipient = clients.get(target)
+                if recipient and websocket_is_open(recipient):
+                    await recipient.send(raw_message)
+                    logging.info('Relayed encrypted signal from %s to %s', sender or '<unknown>', target)
+                else:
+                    queue_signal(target, raw_message)
+                    logging.info('Target %s not connected; queued encrypted signal', target)
                 continue
 
             # Mycelium protocol packets

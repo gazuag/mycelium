@@ -1,6 +1,13 @@
 import { isPeerFingerprint } from './protocol';
+import {
+  isPeerSignalEnvelope,
+  MAX_PEER_SIGNAL_ENVELOPE_BYTES,
+  type PeerSignalEnvelope,
+  type PeerSignalType
+} from '../crypto/peer-signalling';
 
 export type SignalMessage =
+  | EncryptedPeerSignalMessage
   | {
       type: 'offer' | 'answer' | 'ice-candidate';
       from: string;
@@ -31,8 +38,51 @@ const ONLINE_PEER_LIST_TIMEOUT_MS = 5_000;
 
 export type PeerSignalMessage = Extract<SignalMessage, { type: 'offer' | 'answer' | 'ice-candidate' }>;
 
+export interface EncryptedPeerSignalMessage {
+  readonly type: 'encrypted-signal';
+  readonly from: string;
+  readonly to: string;
+  readonly negotiationId: string;
+  readonly signalType: PeerSignalType;
+  readonly envelope: PeerSignalEnvelope;
+}
+
+const MAX_ENCRYPTED_SIGNAL_WIRE_BYTES = MAX_PEER_SIGNAL_ENVELOPE_BYTES + 1024;
+
 export function isNegotiationId(value: unknown): value is string {
   return typeof value === 'string' && value.trim().length > 0 && value.length <= 128;
+}
+
+export function isEncryptedPeerSignalMessage(value: unknown): value is EncryptedPeerSignalMessage {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  const message = value as Partial<EncryptedPeerSignalMessage>;
+  const keys = Object.keys(value);
+  if (keys.length !== 6
+    || keys.some((key) => !['type', 'from', 'to', 'negotiationId', 'signalType', 'envelope'].includes(key))
+    || message.type !== 'encrypted-signal'
+    || !isPeerFingerprint(message.from)
+    || !isPeerFingerprint(message.to)
+    || !isNegotiationId(message.negotiationId)
+    || (message.signalType !== 'offer' && message.signalType !== 'answer' && message.signalType !== 'ice-candidate')
+    || !isPeerSignalEnvelope(message.envelope)) {
+    return false;
+  }
+  const envelope = message.envelope;
+  return envelope.origin === message.from
+    && envelope.destination === message.to
+    && envelope.negotiationId === message.negotiationId
+    && envelope.signalType === message.signalType
+    && new TextEncoder().encode(JSON.stringify(value)).byteLength <= MAX_ENCRYPTED_SIGNAL_WIRE_BYTES;
+}
+
+export class OrderedSignalQueue {
+  private tail: Promise<void> = Promise.resolve();
+
+  enqueue<T>(operation: () => Promise<T>): Promise<T> {
+    const result = this.tail.then(operation);
+    this.tail = result.then(() => undefined, () => undefined);
+    return result;
+  }
 }
 
 export function shouldYieldToRemoteOffer(localPeerId: string, remotePeerId: string): boolean {
@@ -152,13 +202,19 @@ export function connectToSignalling(
         onMessage({ type: 'peer-discovery-result', packet: parsed });
         return;
       }
-      const message = parsed as SignalMessage;
-      if (message?.type === 'offer' || message?.type === 'answer' || message?.type === 'ice-candidate') {
-        if (!isPeerSignalMessage(message)) {
-          console.warn('Ignoring malformed peer signalling message');
+      if (parsed?.type === 'encrypted-signal') {
+        if (!isEncryptedPeerSignalMessage(parsed)) {
+          console.warn('Ignoring malformed encrypted peer signalling message');
           return;
         }
+        onMessage(parsed);
+        return;
       }
+      if (parsed?.type === 'offer' || parsed?.type === 'answer' || parsed?.type === 'ice-candidate') {
+        console.warn('Ignoring unencrypted peer signalling message');
+        return;
+      }
+      const message = parsed as SignalMessage;
       onMessage(message);
     } catch (error) {
       console.error('Failed to parse signalling message', error);
@@ -166,10 +222,6 @@ export function connectToSignalling(
   });
 
   return socket;
-}
-
-export function sendSignal(socket: WebSocket, message: SignalMessage) {
-  socket.send(JSON.stringify(message));
 }
 
 export function requestOnlinePeerList(socket: WebSocket, localId: string): Promise<string[]> {

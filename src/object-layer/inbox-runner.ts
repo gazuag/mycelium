@@ -11,7 +11,7 @@ export interface InboxRunnerOptions {
   loadBackfillState?: (identityKey: string) => Promise<InboxBackfillState | null>;
   saveBackfillState?: (identityKey: string, state: InboxBackfillState | null) => Promise<unknown>;
   onStored?: (objects: DistributedObject[]) => void | Promise<void>;
-  onValidatedObject?: (peerId: string, object: DistributedObject) => void;
+  onStoredObject?: (peerId: string, object: DistributedObject) => void;
   now?: () => Date;
 }
 
@@ -24,10 +24,16 @@ export function createInboxRunner({
   loadBackfillState,
   saveBackfillState,
   onStored,
-  onValidatedObject,
+  onStoredObject,
   now
 }: InboxRunnerOptions): { syncOnce: () => Promise<{ stored: number; truncated: boolean }> } {
-  const fetchPage = fetchPageFromPeers(transport, { sender: myPublicKey, onValidatedObject });
+  const supplierByObject = new WeakMap<DistributedObject, string>();
+  const fetchPage = fetchPageFromPeers(transport, {
+    sender: myPublicKey,
+    onValidatedObject: (peerId, object) => {
+      if (!supplierByObject.has(object)) supplierByObject.set(object, peerId);
+    }
+  });
 
   return {
     async syncOnce() {
@@ -39,6 +45,10 @@ export function createInboxRunner({
         backfillState,
         store,
         fetchPage,
+        onStoredObject: (object) => {
+          const supplierPeerId = supplierByObject.get(object);
+          if (supplierPeerId) onStoredObject?.(supplierPeerId, object);
+        },
         ...(now ? { now } : {})
       });
 

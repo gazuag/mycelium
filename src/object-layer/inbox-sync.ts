@@ -89,6 +89,7 @@ export async function syncInbox({
   backfillState = null,
   store,
   fetchPage,
+  onStoredObject,
   now = () => new Date(),
   overlapMs = 48 * 60 * 60 * 1000
 }: {
@@ -97,6 +98,7 @@ export async function syncInbox({
   backfillState?: InboxBackfillState | null;
   store: ObjectStore;
   fetchPage: InboxFetchPage;
+  onStoredObject?: (object: DistributedObject) => void;
   now?: () => Date;
   overlapMs?: number;
 }): Promise<{
@@ -184,7 +186,10 @@ export async function syncInbox({
     for (const object of accepted) {
       if (storedIds.has(object.object_id)) continue;
       storedIds.add(object.object_id);
-      if (await store.put(object)) stored.push(object);
+      if (await store.put(object)) {
+        stored.push(object);
+        onStoredObject?.(object);
+      }
     }
     return { stored, truncated };
   }

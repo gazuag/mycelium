@@ -2,6 +2,8 @@ import 'fake-indexeddb/auto';
 import { beforeEach, describe, expect, it } from 'vitest';
 import {
   CONNECTION_OBSERVATION_RETENTION_MS,
+  FIND_OBSERVATION_RETENTION_MS,
+  OBJECT_SUPPLY_RETENTION_MS,
   MAX_CONNECTION_PEERS,
   MAX_FIND_OBSERVATIONS,
   MAX_OBJECT_SUPPLY_OBSERVATIONS,
@@ -91,6 +93,22 @@ describe('local topology observations', () => {
     });
   });
 
+  it('caps repeated successful connections at the retained session limit', async () => {
+    const openedAt = Date.parse('2026-10-27T12:00:00.000Z');
+    for (let index = 0; index < 25; index += 1) {
+      await recordConnectionOpened(
+        SESSION_PEER,
+        connectionObservationId(`bounded-connection-${index}`),
+        sessionIdentity,
+        openedAt + index
+      );
+    }
+
+    const [observation] = await loadConnectionObservations();
+    expect(observation.success_count).toBe(20);
+    expect(observation.sessions).toHaveLength(20);
+  });
+
   it('records connection duration on close and derives duration while still open', async () => {
     const openedAt = Date.parse('2026-10-27T12:00:00.000Z');
     const sessionId = connectionObservationId('connection-2');
@@ -165,6 +183,33 @@ describe('local topology observations', () => {
     await expect(loadConnectionObservations()).resolves.toEqual([]);
   });
 
+  it('keeps FIND forwarding timestamps and responded status when an older update arrives', async () => {
+    const initialTime = Date.parse('2026-10-27T12:00:00.000Z');
+    const respondedTime = initialTime + 2_000;
+    await recordFindForwarding('stale-request', 'parent-peer', 'child-peer', 'pending', initialTime);
+    await recordFindForwarding('stale-request', 'parent-peer', 'child-peer', 'responded', respondedTime);
+    await recordFindForwarding('stale-request', 'parent-peer', 'child-peer', 'failed', initialTime + 1_000);
+
+    const [observation] = await loadFindForwardingObservations(respondedTime + 1);
+    expect(observation.status).toBe('responded');
+    expect(observation.updated_at).toBe(new Date(respondedTime).toISOString());
+    expect(observation.expires_at).toBe(new Date(respondedTime + FIND_OBSERVATION_RETENTION_MS).toISOString());
+  });
+
+  it('advances FIND status and timestamps for newer updates', async () => {
+    const initialTime = Date.parse('2026-10-27T12:00:00.000Z');
+    const failedTime = initialTime + 1_000;
+    const respondedTime = initialTime + 2_000;
+    await recordFindForwarding('newer-request', 'parent-peer', 'child-peer', 'pending', initialTime);
+    await recordFindForwarding('newer-request', 'parent-peer', 'child-peer', 'failed', failedTime);
+    await recordFindForwarding('newer-request', 'parent-peer', 'child-peer', 'responded', respondedTime);
+
+    const [observation] = await loadFindForwardingObservations(respondedTime + 1);
+    expect(observation.status).toBe('responded');
+    expect(observation.updated_at).toBe(new Date(respondedTime).toISOString());
+    expect(observation.expires_at).toBe(new Date(respondedTime + FIND_OBSERVATION_RETENTION_MS).toISOString());
+  });
+
   it('stores supplier and object author as distinct transfer fields', async () => {
     await recordValidatedObjectSupply('supplier-peer', 'object-1', 'author-key', Date.now());
 
@@ -211,23 +256,24 @@ describe('local topology observations', () => {
     db.close();
   });
 
-  it('enforces a hard cap on persisted connection peers', async () => {
+  it('enforces the connection peer cap during repeated writes across distinct peers', async () => {
     const now = Date.now();
+    const seededExpiry = new Date(now + CONNECTION_OBSERVATION_RETENTION_MS - 1_000).toISOString();
+    const seededUpdatedAt = new Date(now - 1_000).toISOString();
     const db = await openDatabase();
     await new Promise<void>((resolve, reject) => {
       const transaction = db.transaction('peer_connection_observations', 'readwrite');
       const store = transaction.objectStore('peer_connection_observations');
-      for (let index = 0; index < MAX_CONNECTION_PEERS + 3; index += 1) {
-        const updatedAt = new Date(now + index).toISOString();
+      for (let index = 0; index < MAX_CONNECTION_PEERS; index += 1) {
         store.put({
           id: `peer-${index}`,
           peer_id: `peer-${index}`,
           success_count: 1,
-          most_recent_success: updatedAt,
+          most_recent_success: seededUpdatedAt,
           recent_failures: [],
           sessions: [],
-          updated_at: updatedAt,
-          expires_at: new Date(now + CONNECTION_OBSERVATION_RETENTION_MS).toISOString()
+          updated_at: seededUpdatedAt,
+          expires_at: seededExpiry
         });
       }
       transaction.oncomplete = () => resolve();
@@ -235,15 +281,25 @@ describe('local topology observations', () => {
     });
     db.close();
 
-    await pruneExpiredObservations(now);
-    const [count] = await Promise.all([loadConnectionObservations(now).then((observations) => observations.length)]);
-    expect(count).toBe(MAX_CONNECTION_PEERS);
+    for (let index = 0; index < 3; index += 1) {
+      const peerId = `writer-peer-${index}`;
+      await recordConnectionFailure(peerId, `writer-attempt-${index}-1`, now + index);
+      await recordConnectionFailure(peerId, `writer-attempt-${index}-2`, now + index + 10);
+    }
+
+    const observations = await loadConnectionObservations(now + 100);
+    expect(observations).toHaveLength(MAX_CONNECTION_PEERS);
+    for (let index = 0; index < 3; index += 1) {
+      expect(observations.find((observation) => observation.peer_id === `writer-peer-${index}`)?.recent_failures)
+        .toHaveLength(2);
+    }
   });
 
-  it('enforces hard caps on FIND and object-supply observations', async () => {
+  it('enforces FIND and object-supply caps during repeated recording writes', async () => {
     const now = Date.now();
-    const timestamp = new Date(now).toISOString();
-    const expiresAt = new Date(now + CONNECTION_OBSERVATION_RETENTION_MS).toISOString();
+    const seededUpdatedAt = new Date(now - 1_000).toISOString();
+    const findExpiry = new Date(now + FIND_OBSERVATION_RETENTION_MS - 1_000).toISOString();
+    const supplyExpiry = new Date(now + OBJECT_SUPPLY_RETENTION_MS - 1_000).toISOString();
     const db = await openDatabase();
     await new Promise<void>((resolve, reject) => {
       const transaction = db.transaction([
@@ -252,7 +308,7 @@ describe('local topology observations', () => {
       ], 'readwrite');
       const forwarding = transaction.objectStore('find_forwarding_observations');
       const supplies = transaction.objectStore('object_supply_observations');
-      for (let index = 0; index < MAX_FIND_OBSERVATIONS + 3; index += 1) {
+      for (let index = 0; index < MAX_FIND_OBSERVATIONS; index += 1) {
         forwarding.put({
           id: `find-${index}`,
           request_id: `request-${index}`,
@@ -261,12 +317,12 @@ describe('local topology observations', () => {
           child_peer_id: 'child',
           child_peer_identity_kind: 'session',
           status: 'pending',
-          observed_at: timestamp,
-          updated_at: timestamp,
-          expires_at: expiresAt
+          observed_at: seededUpdatedAt,
+          updated_at: seededUpdatedAt,
+          expires_at: findExpiry
         });
       }
-      for (let index = 0; index < MAX_OBJECT_SUPPLY_OBSERVATIONS + 3; index += 1) {
+      for (let index = 0; index < MAX_OBJECT_SUPPLY_OBSERVATIONS; index += 1) {
         supplies.put({
           id: `supply-${index}`,
           supplier_peer_id: 'supplier',
@@ -275,10 +331,10 @@ describe('local topology observations', () => {
           object_author: 'author',
           object_author_verified: true,
           validated: true,
-          first_observed_at: timestamp,
-          last_observed_at: timestamp,
-          updated_at: timestamp,
-          expires_at: expiresAt
+          first_observed_at: seededUpdatedAt,
+          last_observed_at: seededUpdatedAt,
+          updated_at: seededUpdatedAt,
+          expires_at: supplyExpiry
         });
       }
       transaction.oncomplete = () => resolve();
@@ -286,9 +342,23 @@ describe('local topology observations', () => {
     });
     db.close();
 
-    await pruneExpiredObservations(now);
-    await expect(loadFindForwardingObservations(now)).resolves.toHaveLength(MAX_FIND_OBSERVATIONS);
-    await expect(loadObjectSupplyObservations(now)).resolves.toHaveLength(MAX_OBJECT_SUPPLY_OBSERVATIONS);
+    for (let index = 0; index < 3; index += 1) {
+      await recordFindForwarding(
+        `writer-request-${index}`,
+        'writer-parent',
+        'writer-child',
+        'pending',
+        now + index
+      );
+      await recordValidatedObjectSupply('writer-supplier', `writer-object-${index}`, 'writer-author', now + index);
+    }
+
+    const findObservations = await loadFindForwardingObservations(now + 100);
+    const supplyObservations = await loadObjectSupplyObservations(now + 100);
+    expect(findObservations).toHaveLength(MAX_FIND_OBSERVATIONS);
+    expect(findObservations.some((observation) => observation.request_id === 'writer-request-2')).toBe(true);
+    expect(supplyObservations).toHaveLength(MAX_OBJECT_SUPPLY_OBSERVATIONS);
+    expect(supplyObservations.some((observation) => observation.object_id === 'writer-object-2')).toBe(true);
   });
 
   it('rejects identity claims that do not match the observed session peer', async () => {

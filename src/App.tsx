@@ -1,7 +1,23 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { deriveFingerprint, sha256, signString } from './crypto/identity';
 import { decryptJsonPayload, encryptJsonPayload, type VaultBlob } from './crypto/key-vault';
-import { connectToSignalling, requestOnlinePeerList, resolveOnlinePeerList, resolveSignalServerUrl, SignalMessage } from './p2p/signalling';
+import {
+  createPeerSignalEnvelope,
+  openPeerSignalEnvelope,
+  PeerSignalReplayGuard,
+  type PeerSignalIdentity
+} from './crypto/peer-signalling';
+import {
+  connectToSignalling,
+  isEncryptedPeerSignalMessage,
+  OrderedSignalQueue,
+  requestOnlinePeerList,
+  resolveOnlinePeerList,
+  resolveSignalServerUrl,
+  SignalMessage,
+  type EncryptedPeerSignalMessage,
+  type PeerSignalMessage
+} from './p2p/signalling';
 import { configureIceServers, PeerConnectionManager } from './p2p/webrtc';
 import { closeAndRemovePeerManager } from './p2p/peer-manager-registry';
 import {
@@ -15,7 +31,6 @@ import {
   PeerConnectionCapacity,
   PeerRecoveryCoordinator
 } from './p2p/peer-recovery';
-import { estimateLocalPeerUsefulness } from './p2p/peer-usefulness';
 import { PeerConnectionObjectTransport } from './p2p/object-transport';
 import {
   connectionObservationId,
@@ -68,6 +83,11 @@ import { CollapsibleSection } from './components/CollapsibleSection';
 import { ExternalImageLimitContext } from './components/MarkdownContent';
 import { canonicalize, createPacketId, isPeerFingerprint, type MyceliumPacket, type PacketSigner } from './p2p/protocol';
 import { dispatchAuthenticatedProfileMetadata } from './p2p/profile-auth';
+import {
+  loadServerUseMode,
+  saveServerUseMode,
+  type ServerUseMode
+} from './p2p/server-use-mode';
 import {
   createSequencedPeerMetadata,
   describePeerMetadataPreparationFailure,
@@ -311,6 +331,10 @@ function App() {
   const peerRecoveryAttemptResolversRef = useRef(new Map<string, (connected: boolean) => void>());
   const peerDisconnectedTimeoutsRef = useRef(new Map<string, number>());
   const signallingSocketRef = useRef<WebSocket | null>(null);
+  const outgoingPeerSignalQueueRef = useRef(new OrderedSignalQueue());
+  const incomingPeerSignalQueueRef = useRef(new OrderedSignalQueue());
+  const peerSignalReplayGuardRef = useRef(new PeerSignalReplayGuard());
+  const peerSignalReplayIdentityRef = useRef<Pick<IdentityRecord, 'id' | 'publicKey' | 'privateKey' | 'encryptionPrivateKey'> | null>(null);
   const reconnectTimerRef = useRef<number | null>(null);
   const suppressReconnectRef = useRef(false);
   const contactsRef = useRef<Contact[]>([]);
@@ -322,8 +346,13 @@ function App() {
     recommendations: [],
     discovery: []
   });
+  const [serverUseMode, setServerUseMode] = useState<ServerUseMode>(loadServerUseMode);
+  const serverUseModeRef = useRef(serverUseMode);
+  serverUseModeRef.current = serverUseMode;
   const [connectionStatus, setConnectionStatus] = useState<ConnectionState>('idle');
-  const [signallingStatus, setSignallingStatus] = useState('idle');
+  const [signallingStatus, setSignallingStatus] = useState(
+    serverUseMode === 'peer-only' ? 'disabled' : 'idle'
+  );
   const signallingStatusRef = useRef(signallingStatus);
   signallingStatusRef.current = signallingStatus;
   const [connectedPeerIds, setConnectedPeerIds] = useState<string[]>([]);
@@ -600,6 +629,47 @@ function App() {
     return turnIceInitializationRef.current;
   };
 
+  const processDecryptedPeerSignal = async (
+    message: PeerSignalMessage,
+    socket: WebSocket
+  ) => {
+    const localIdentity = identityRef.current;
+    if (!localIdentity || message.to !== localIdentity.id) return;
+    const peerId = message.from;
+    if (peerId === localIdentity.id) {
+      addLog(`Ignoring encrypted signalling message from self: ${message.type}`);
+      return;
+    }
+    if (!isValidPeerFingerprint(peerId) || blockedPeersRef.current.has(peerId)) {
+      addLog(`Ignoring encrypted signalling message from invalid or blocked peer: ${peerId}`);
+      return;
+    }
+    if (message.type === 'offer') {
+      if (!startPeerAttemptTimeout(peerId, 30_000, 'inbound')) {
+        addLog(`Ignoring inbound offer from ${peerId}: connection capacity is full`);
+        return;
+      }
+    } else if (
+      !objectTransportRef.current?.connectedPeers().includes(peerId)
+      && !activePeerAttemptsRef.current.has(peerId)
+    ) {
+      addLog(`Ignoring ${message.type} from ${peerId} without an admitted connection attempt`);
+      return;
+    }
+    const manager = ensurePeerManager(peerId);
+    if (!manager) return;
+    try {
+      await manager.handleSignal(message, socket);
+    } catch (error) {
+      if (peerManagersRef.current[peerId] !== manager) return;
+      recordPeerAttemptFailure(peerId);
+      settlePeerRecoveryAttempt(peerId, false);
+      addLog(`Peer ${peerId} encrypted signalling negotiation failed: ${error instanceof Error ? error.message : String(error)}`);
+      closeAndRemoveAuthenticatedPeerManager(peerId, manager);
+      peerRecoveryRef.current?.notifyConnectivityChanged();
+    }
+  };
+
   useEffect(() => {
     const navigation = readAppNavigationState(window.history.state);
     window.history.replaceState(
@@ -697,6 +767,26 @@ function App() {
   }, [identity]);
 
   useEffect(() => {
+    const previous = peerSignalReplayIdentityRef.current;
+    if (!identity
+      || !previous
+      || previous.id !== identity.id
+      || previous.publicKey !== identity.publicKey
+      || previous.privateKey !== identity.privateKey
+      || previous.encryptionPrivateKey !== identity.encryptionPrivateKey) {
+      peerSignalReplayGuardRef.current = new PeerSignalReplayGuard();
+    }
+    peerSignalReplayIdentityRef.current = identity
+      ? {
+          id: identity.id,
+          publicKey: identity.publicKey,
+          privateKey: identity.privateKey,
+          encryptionPrivateKey: identity.encryptionPrivateKey
+        }
+      : null;
+  }, [identity?.id, identity?.publicKey, identity?.privateKey, identity?.encryptionPrivateKey]);
+
+  useEffect(() => {
     if (!identity) {
       feedSyncPeerRef.current = null;
       return;
@@ -755,7 +845,7 @@ function App() {
       loadBackfillState: loadInboxBackfillState,
       saveBackfillState: saveInboxBackfillState,
       events: dmEventsRef.current,
-      onValidatedObject: (peerId, object) => observeValidatedObjectSupply(peerId, object, addLog)
+      onStoredObject: (peerId, object) => observeValidatedObjectSupply(peerId, object, addLog)
     });
     const outboxStore = outboxStoreRef.current;
     if (!outboxStore) return;
@@ -1611,9 +1701,6 @@ function App() {
       if (aggregationState) {
         if (peerId !== aggregationState.upstreamPeer && aggregationState.aggregation.hasChild(peerId)) {
           const validatedObjects = await validateFindResponseObjects(packet, requestId!, aggregationState.requestedObjectIds);
-          for (const object of validatedObjects) {
-            observeValidatedObjectSupply(peerId, object, addLog);
-          }
           const objects = await filterTombstonedObjects(validatedObjects, store);
           void recordFindForwarding(requestId!, aggregationState.upstreamPeer, peerId, 'responded')
             .catch((error: unknown) => addLog(`Failed to record FIND forwarding response: ${error instanceof Error ? error.message : String(error)}`));
@@ -1648,10 +1735,6 @@ function App() {
         void recordFindForwarding(requestId!, route.upstreamPeer, peerId, 'responded')
           .catch((error: unknown) => addLog(`Failed to record FIND forwarding response: ${error instanceof Error ? error.message : String(error)}`));
         const shouldRetainRoute = shouldRetainFindRequestRoute(peerId, route, aggregationState);
-        const validatedSuppliedObjects = await validateFindResponseObjects(packet, requestId!, new Set());
-        for (const object of validatedSuppliedObjects) {
-          observeValidatedObjectSupply(peerId, object, addLog);
-        }
         const childObjects = Array.isArray(packet.payload.objects)
           ? packet.payload.objects
           : packet.payload.object ? [packet.payload.object] : [];
@@ -1697,6 +1780,9 @@ function App() {
       : null;
     const validIncomingPost = incomingPost ? await validateObject(incomingPost) : false;
     const stored = await receiveObjectPacket(packet, store);
+    if (packet.type === 'OBJECT_STORE' && stored) {
+      observeValidatedObjectSupply(peerId, packet.payload.object, addLog);
+    }
     if (packet.type === 'OBJECT_STORE' && packet.payload.object.object_type === IDENTITY_OBJECT_TYPE) {
       await updateContactFromIdentityObject(packet.payload.object as IdentityObject);
     }
@@ -2131,6 +2217,100 @@ function App() {
     }
   };
 
+  const resolvePeerSignalIdentityObject = async (peerId: string): Promise<IdentityObject | null> => {
+    const contact = contactsRef.current.find((candidate) => candidate.fingerprint === peerId);
+    const store = objectStoreRef.current;
+    const candidates: IdentityObject[] = [];
+    if (store && contact?.publicKey && contact.publicKey !== peerId) {
+      const latest = await getLatestIdentityObject(store, contact.publicKey);
+      if (latest) candidates.push(latest);
+    }
+    if (store) candidates.push(...await getLatestIdentityObjects(store));
+    if (contact?.identityObject) candidates.push(contact.identityObject);
+
+    for (const candidate of candidates) {
+      if (isObjectExpired(candidate)
+        || !(await validateIdentityObject(candidate))
+        || await deriveFingerprint(candidate.author) !== peerId) {
+        continue;
+      }
+      return candidate;
+    }
+    return null;
+  };
+
+  const resolveLocalPeerSignalIdentity = async (localIdentity: IdentityRecord): Promise<PeerSignalIdentity> => {
+    const store = objectStoreRef.current;
+    if (!store) throw new Error('Local peer signalling identity is unavailable');
+    const identityObject = await getLatestIdentityObject(store, localIdentity.publicKey);
+    if (!identityObject
+      || isObjectExpired(identityObject)
+      || identityObject.author !== localIdentity.publicKey
+      || identityObject.payload.encryption_public_key !== localIdentity.encryptionPublicKey
+      || await deriveFingerprint(identityObject.author) !== localIdentity.id) {
+      throw new Error('A valid local signed identity profile is unavailable for encrypted signalling');
+    }
+    return {
+      identityObject,
+      signingPrivateKey: localIdentity.privateKey,
+      encryptionPrivateKey: localIdentity.encryptionPrivateKey
+    };
+  };
+
+  const enqueueEncryptedPeerSignal = (
+    message: PeerSignalMessage,
+    socket?: WebSocket,
+    expectedIdentity?: IdentityRecord
+  ): Promise<void> => outgoingPeerSignalQueueRef.current.enqueue(async () => {
+    const localIdentity = identityRef.current;
+    if (!socket || socket.readyState !== WebSocket.OPEN) {
+      throw new Error('Encrypted signalling send failed: WebSocket is not open');
+    }
+    if (!localIdentity || message.from !== localIdentity.id || blockedPeersRef.current.has(message.to)) {
+      throw new Error('Encrypted signalling sender or recipient is unavailable');
+    }
+    if (expectedIdentity
+      && (localIdentity.id !== expectedIdentity.id
+        || localIdentity.privateKey !== expectedIdentity.privateKey
+        || localIdentity.encryptionPrivateKey !== expectedIdentity.encryptionPrivateKey)) {
+      throw new Error('Encrypted signalling send cancelled because the local identity changed');
+    }
+    const negotiationId = message.payload.negotiationId;
+    if (typeof negotiationId !== 'string') {
+      throw new Error('Encrypted signalling negotiation ID is missing');
+    }
+    const recipientIdentityObject = await resolvePeerSignalIdentityObject(message.to);
+    if (!recipientIdentityObject) {
+      throw new Error(`A valid signed identity profile is unavailable for ${message.to}`);
+    }
+    const sender = await resolveLocalPeerSignalIdentity(localIdentity);
+    const envelope = await createPeerSignalEnvelope(
+      sender,
+      { identityObject: recipientIdentityObject },
+      negotiationId,
+      message.type,
+      message.payload
+    );
+    const wireMessage: EncryptedPeerSignalMessage = {
+      type: 'encrypted-signal',
+      from: message.from,
+      to: message.to,
+      negotiationId,
+      signalType: message.type,
+      envelope
+    };
+    if (!isEncryptedPeerSignalMessage(wireMessage)) {
+      throw new Error('Encrypted signalling wire message failed validation');
+    }
+    if (identityRef.current?.id !== localIdentity.id
+      || identityRef.current.privateKey !== localIdentity.privateKey
+      || identityRef.current.encryptionPrivateKey !== localIdentity.encryptionPrivateKey
+      || socket.readyState !== WebSocket.OPEN) {
+      throw new Error('Encrypted signalling send cancelled because the identity or WebSocket changed');
+    }
+    socket.send(JSON.stringify(wireMessage));
+  });
+
   const handleIdentityProfileResponse = async (
     peerId: string,
     manager: PeerConnectionManager,
@@ -2414,6 +2594,37 @@ function App() {
     }
   };
 
+  const handleSaveServerUseMode = (mode: ServerUseMode): boolean => {
+    if (mode === serverUseModeRef.current) return true;
+    try {
+      saveServerUseMode(mode);
+    } catch (error) {
+      addLog(`Connection mode could not be saved: ${error instanceof Error ? error.message : String(error)}`);
+      return false;
+    }
+
+    serverUseModeRef.current = mode;
+    if (mode === 'peer-only') {
+      suppressReconnectRef.current = true;
+      if (reconnectTimerRef.current !== null) {
+        window.clearTimeout(reconnectTimerRef.current);
+        reconnectTimerRef.current = null;
+      }
+      cancelPendingPeerNegotiations();
+      const socket = signallingSocketRef.current;
+      signallingSocketRef.current = null;
+      socket?.close();
+      signallingStatusRef.current = 'disabled';
+      setSignallingStatus('disabled');
+      addLog('Peer-only mode enabled: signalling disabled; pending negotiations cancelled; established direct connections kept open.');
+    } else {
+      suppressReconnectRef.current = false;
+      addLog('Server-assisted mode enabled: reconnecting to signalling and discovery services.');
+    }
+    setServerUseMode(mode);
+    return true;
+  };
+
   const startPeerWaitingInterval = (peerId: string) => {
     if (waitingPeerIntervalsRef.current.has(peerId)) return;
     waitingPeerIntervalsRef.current.set(peerId, window.setInterval(() => {
@@ -2493,12 +2704,7 @@ function App() {
           setDataChannelOpen(false);
         }
       },
-      (signal) => {
-        const socket = signallingSocketRef.current;
-        if (socket && socket.readyState === WebSocket.OPEN) {
-          socket.send(JSON.stringify(signal));
-        }
-      },
+      (signal, socket) => enqueueEncryptedPeerSignal(signal, socket, identity),
       async (peer: string, object: DistributedObject) => {
         if (!isCurrentManager(peer)) return;
         if (blockedPeersRef.current.has(peer)) {
@@ -2533,7 +2739,7 @@ function App() {
           }
           throw error;
         }
-        if (await validateObject(object)) {
+        if (stored) {
           observeValidatedObjectSupply(peer, object, addLog);
         }
         if (object.object_type === IDENTITY_OBJECT_TYPE) {
@@ -2657,8 +2863,9 @@ function App() {
               }
               throw error;
             }
-            for (const object of objects) {
-              if (object && await validateObject(object)) {
+            for (let index = 0; index < objects.length; index += 1) {
+              const object = objects[index];
+              if (object && storedFlags[index]) {
                 observeValidatedObjectSupply(peer, object, addLog);
               }
             }
@@ -3018,6 +3225,7 @@ function App() {
 
   useEffect(() => {
     if (!identity?.id || !contactsLoaded) return;
+    if (serverUseMode !== 'server-assisted') return;
 
     const capacity = new PeerConnectionCapacity(
       () => objectTransportRef.current?.connectedPeers() ?? [],
@@ -3034,11 +3242,6 @@ function App() {
           isValidPeerFingerprint(contact.fingerprint) && typeof contact.lastSeen === 'string'
         ))
         .map((contact) => ({ peerId: contact.fingerprint, lastConnectedAt: contact.lastSeen })),
-      getPeerUsefulnessEstimates: (peerIds, connectedPeerIds) =>
-        estimateLocalPeerUsefulness(peerIds, connectedPeerIds),
-      onPeerUsefulnessError: (error) => {
-        addLog(`Peer usefulness estimate unavailable; retaining existing candidate order: ${error instanceof Error ? error.message : String(error)}`);
-      },
       discoverOnlinePeers: async () => {
         const socket = signallingSocketRef.current;
         const localPeerId = identityRef.current?.id;
@@ -3090,7 +3293,7 @@ function App() {
       if (peerRecoveryRef.current === recovery) peerRecoveryRef.current = null;
       if (peerCapacityRef.current === capacity) peerCapacityRef.current = null;
     };
-  }, [identity?.id, contactsLoaded]);
+  }, [identity?.id, contactsLoaded, serverUseMode]);
 
   useEffect(() => {
     peerRecoveryRef.current?.notifyConnectivityChanged();
@@ -3272,14 +3475,22 @@ function App() {
 
   useEffect(() => {
     if (!identity?.id) return;
+    if (serverUseMode === 'peer-only') {
+      signallingSocketRef.current = null;
+      setSignallingStatus('disabled');
+      return;
+    }
 
     suppressReconnectRef.current = false;
     const signalUrl = resolveSignalServerUrl();
     addLog(`Connecting to signalling endpoint: ${signalUrl}`);
 
-    const socket = connectToSignalling(
+    let socket: WebSocket | null = null;
+    const activeSocket = connectToSignalling(
       identity.id,
       async (message: SignalMessage) => {
+        const messageSocket = socket;
+        if (!messageSocket || signallingSocketRef.current !== messageSocket) return;
         if (message.type === 'peer-list') {
           const peerIds = Array.isArray(message.peers)
             ? message.peers.filter((peerId): peerId is string => typeof peerId === 'string')
@@ -3304,44 +3515,54 @@ function App() {
           return;
         }
 
-        if (message.type === 'offer' || message.type === 'answer' || message.type === 'ice-candidate') {
-          const peerId = message.from;
-          if (peerId === identityRef.current?.id) {
-            addLog(`Ignoring signalling message from self: ${message.type}`);
+        if (message.type === 'encrypted-signal') {
+          if (!isEncryptedPeerSignalMessage(message)) {
+            addLog('Ignoring malformed encrypted signalling message');
             return;
           }
-          if (!isValidPeerFingerprint(peerId) || blockedPeersRef.current.has(peerId)) {
-            addLog(`Ignoring signalling message from invalid or blocked peer: ${peerId}`);
-            return;
-          }
-          if (message.type === 'offer') {
-            if (!startPeerAttemptTimeout(peerId, 30_000, 'inbound')) {
-              addLog(`Ignoring inbound offer from ${peerId}: connection capacity is full`);
+          const queued = incomingPeerSignalQueueRef.current.enqueue(async () => {
+            const localIdentity = identityRef.current;
+            if (!localIdentity
+              || localIdentity.id !== identity.id
+              || localIdentity.privateKey !== identity.privateKey
+              || localIdentity.encryptionPrivateKey !== identity.encryptionPrivateKey
+              || signallingSocketRef.current !== messageSocket
+              || messageSocket.readyState !== WebSocket.OPEN) {
               return;
             }
-          } else if (
-            !objectTransportRef.current?.connectedPeers().includes(peerId)
-            && !activePeerAttemptsRef.current.has(peerId)
-          ) {
-            addLog(`Ignoring ${message.type} from ${peerId} without an admitted connection attempt`);
-            return;
-          }
-          const manager = ensurePeerManager(peerId);
-          if (manager) {
-            try {
-              await manager.handleSignal(message, socket);
-            } catch (error) {
-              if (peerManagersRef.current[peerId] !== manager) return;
-              recordPeerAttemptFailure(peerId);
-              settlePeerRecoveryAttempt(peerId, false);
-              addLog(`Peer ${peerId} signalling negotiation failed: ${error instanceof Error ? error.message : String(error)}`);
-              closeAndRemoveAuthenticatedPeerManager(peerId, manager);
-              peerRecoveryRef.current?.notifyConnectivityChanged();
+            if (message.from === localIdentity.id || blockedPeersRef.current.has(message.from)) {
+              addLog(`Ignoring encrypted signalling message from self or blocked peer: ${message.from}`);
+              return;
             }
-          }
+            const remoteIdentityObject = await resolvePeerSignalIdentityObject(message.from);
+            if (!remoteIdentityObject) {
+              throw new Error(`No valid, unexpired signed identity profile is available for ${message.from}`);
+            }
+            const localSignalIdentity = await resolveLocalPeerSignalIdentity(localIdentity);
+            const decrypted = await openPeerSignalEnvelope(
+              message.envelope,
+              localSignalIdentity,
+              { identityObject: remoteIdentityObject },
+              {
+                negotiationId: message.negotiationId,
+                signalType: message.signalType,
+                replayGuard: peerSignalReplayGuardRef.current
+              }
+            );
+            if (signallingSocketRef.current !== messageSocket || messageSocket.readyState !== WebSocket.OPEN) return;
+            await processDecryptedPeerSignal(decrypted, messageSocket);
+          });
+          void queued.catch((error: unknown) => {
+            addLog(`Rejected encrypted signalling message from ${message.from}: ${error instanceof Error ? error.message : String(error)}`);
+          });
         }
       },
       (status) => {
+        if (socket && signallingSocketRef.current !== socket) return;
+        if (serverUseModeRef.current === 'peer-only') {
+          setSignallingStatus('disabled');
+          return;
+        }
         setSignallingStatus(status);
         addLog(`Signalling server status: ${status}`);
         if (status === 'closed') cancelPendingPeerNegotiations();
@@ -3360,19 +3581,21 @@ function App() {
       }
     );
 
-    signallingSocketRef.current = socket;
+    socket = activeSocket;
+    signallingSocketRef.current = activeSocket;
     return () => {
       suppressReconnectRef.current = true;
       if (reconnectTimerRef.current !== null) {
         window.clearTimeout(reconnectTimerRef.current);
         reconnectTimerRef.current = null;
       }
-      socket.close();
+      if (signallingSocketRef.current === activeSocket) signallingSocketRef.current = null;
+      activeSocket.close();
     };
-  }, [identity, signallingReconnectTick]);
+  }, [identity, signallingReconnectTick, serverUseMode]);
 
   useEffect(() => {
-    if (!identity?.id) return;
+    if (!identity?.id || serverUseMode !== 'server-assisted') return;
     const interval = window.setInterval(() => {
       addLog('30-second peer reconnect interval fired');
       const socket = signallingSocketRef.current;
@@ -3400,7 +3623,7 @@ function App() {
     }, 30000);
 
     return () => window.clearInterval(interval);
-  }, [identity]);
+  }, [identity, serverUseMode]);
 
   useEffect(() => {
     if (!identity?.id) return;
@@ -3566,6 +3789,8 @@ function App() {
         requestPeerOffer(fingerprint, manager, socket);
       }
       addLog(`Attempting connection to ${fingerprint}`);
+    } else if (serverUseModeRef.current === 'peer-only') {
+      addLog('Peer added. Peer-only mode cannot establish a new connection without server-assisted signalling.');
     } else {
       addLog('Peer added. Waiting for signalling connection to connect.');
     }
@@ -4635,6 +4860,8 @@ function App() {
         identityId: identityRef.current?.id ?? '',
         connectedPeers: objectTransportRef.current?.connectedPeers() ?? [],
         signallingStatus: signallingStatusRef.current,
+        serverUseMode: serverUseModeRef.current,
+        activePeerAttemptIds: [...activePeerAttemptsRef.current],
         followingPeerIds: contactsRef.current.filter((contact) => contact.followed).map((contact) => contact.fingerprint),
         contacts: contactsRef.current.map((contact) => ({
           peerId: contact.fingerprint,
@@ -4676,6 +4903,23 @@ function App() {
           author: profile.author,
           objectId: profile.object_id
         })));
+      },
+      identityProfile: async (peerId) => {
+        const store = objectStoreRef.current;
+        const localIdentity = identityRef.current;
+        if (!store || !localIdentity) throw new Error('Object store is not ready');
+        const profile = await getLatestIdentityObject(store, localIdentity.publicKey);
+        if (!profile || await deriveFingerprint(profile.author) !== peerId) {
+          throw new Error(`Identity profile is unavailable for ${peerId}`);
+        }
+        return profile;
+      },
+      cacheIdentityProfile: async (profile, peerId) => {
+        const store = objectStoreRef.current;
+        if (!store) throw new Error('Object store is not ready');
+        if (!await storeRequestedIdentityProfile(store, profile, peerId)) {
+          throw new Error(`Identity profile validation failed for ${peerId}`);
+        }
       },
       findIdentityProfiles: (peerId, authorConnected, ttl = 1) =>
         findObjectsByQuery(peerId, IDENTITY_OBJECT_TYPE, authorConnected, ttl),
@@ -6033,6 +6277,8 @@ function App() {
             discoveryEndpoint={discoveryEndpoint}
             connectionStatus={connectionStatus}
             signallingStatus={signallingStatus}
+            serverUseMode={serverUseMode}
+            onSaveServerUseMode={handleSaveServerUseMode}
             connectedPeers={connectedPeersCount}
             syncStatus={syncStatus}
             recommendationFrequency={homeFeedInjectionFrequencies.recommendation}

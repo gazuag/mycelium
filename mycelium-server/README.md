@@ -46,7 +46,10 @@ signaling a process when the recorded PID is no longer running.
 
 To update or reinstall dependencies, run `./install.sh` again.
 
-This service relays WebRTC offers, answers, and ICE candidates and provides
-optional discovery storage. It does not create, arbitrate, or own P2P
-connections. Deploy and restart it independently from the Python peer in
-`mycelium-peer/`.
+This service relays bounded encrypted WebRTC signal envelopes from browser
+peers and retains the distinct legacy plaintext signal shape used by the
+Python peer. Browser clients accept only encrypted envelopes; the Python peer
+has not yet migrated, so browser-to-Python negotiation is unavailable. The
+service also provides optional discovery storage. It does not create,
+arbitrate, or own P2P connections. Deploy and restart it independently from
+the Python peer in `mycelium-peer/`.

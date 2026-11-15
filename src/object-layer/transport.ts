@@ -834,10 +834,10 @@ export function findObject(
   store: ObjectStore,
   ttl = 2,
   onAcceptedDeleteRequest?: (request: DistributedObject) => Promise<void>,
-  onValidatedObject?: (supplierPeerId: string, object: DistributedObject) => void,
+  onStoredObject?: (supplierPeerId: string, object: DistributedObject) => void,
   onRequestStarted?: (requestId: string) => void
 ): Promise<DistributedObject | null> {
-  return resolveFindRequest(sender, peerId, objectId, ttl, transport, store, onAcceptedDeleteRequest, onValidatedObject, onRequestStarted);
+  return resolveFindRequest(sender, peerId, objectId, ttl, transport, store, onAcceptedDeleteRequest, onStoredObject, onRequestStarted);
 }
 
 // Target number of useful live replicas to aim for when an object's replication_policy omits an explicit budget.
@@ -1082,7 +1082,7 @@ async function resolveFindRequest(
   transport: ObjectTransport,
   store: ObjectStore,
   onAcceptedDeleteRequest?: (request: DistributedObject) => Promise<void>,
-  onValidatedObject?: (supplierPeerId: string, object: DistributedObject) => void,
+  onStoredObject?: (supplierPeerId: string, object: DistributedObject) => void,
   onRequestStarted?: (requestId: string) => void
 ): Promise<DistributedObject | null> {
   if (!Number.isSafeInteger(ttl) || ttl < 0) {
@@ -1134,9 +1134,21 @@ async function resolveFindRequest(
           await replicateObject(sender, object, transport, undefined, new Set([peerId]));
           await onAcceptedDeleteRequest?.(object);
         } else {
-          await store.put(object);
+          const stored = await store.put(object);
+          if (stored) {
+            onStoredObject?.(peerId, object);
+            resolve(object);
+            return;
+          }
+          const existing = await store.get(objectId);
+          if (!existing || existing.object_id !== objectId || !(await validateObject(existing))) {
+            resolve(null);
+            return;
+          }
+          resolve(object);
+          return;
         }
-        onValidatedObject?.(peerId, object);
+        onStoredObject?.(peerId, object);
         resolve(object);
       }).catch(reject);
     });

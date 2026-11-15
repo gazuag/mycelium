@@ -824,6 +824,12 @@ class DiscoveryObjectServerTests(unittest.TestCase):
                     self.server.validate_signal_message(signal['message']),
                     signal['valid'],
                 )
+        for signal in fixture['encryptedSignals']:
+            with self.subTest(message=signal['message']):
+                self.assertEqual(
+                    self.server.validate_encrypted_signal_message(signal['message']),
+                    signal['valid'],
+                )
 
     def test_signalling_relay_validates_envelope_and_registered_sender(self):
         original_clients = self.server.clients.copy()
@@ -843,12 +849,41 @@ class DiscoveryObjectServerTests(unittest.TestCase):
             'payload': {'type': 'offer', 'sdp': 'v=0\r\n'}
         }
         spoofed_offer = {**valid_offer, 'from': 'ff:ff:ff:ff:ff:ff:ff:fd'}
+        encrypted_signal = {
+            'type': 'encrypted-signal',
+            'from': '00:00:00:00:00:00:00:01',
+            'to': 'ff:ff:ff:ff:ff:ff:ff:fe',
+            'negotiationId': 'negotiation-1',
+            'signalType': 'offer',
+            'envelope': {
+                'protocol': 'mycelium-peer-signal-envelope-v1',
+                'version': 1,
+                'origin': '00:00:00:00:00:00:00:01',
+                'destination': 'ff:ff:ff:ff:ff:ff:ff:fe',
+                'negotiationId': 'negotiation-1',
+                'signalType': 'offer',
+                'expiresAt': '2026-11-09T00:00:30.000Z',
+                'messageId': '00000000000000000000000000000001',
+                'nonce': 'AAAAAAAAAAAAAAAA',
+                'ciphertext': 'AAAAAAAAAAAAAAAAAAAAAA==',
+                'signature': 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==',
+            },
+        }
+        mismatched_encrypted_signal = {
+            **encrypted_signal,
+            'envelope': {
+                **encrypted_signal['envelope'],
+                'destination': 'ff:ff:ff:ff:ff:ff:ff:fd',
+            },
+        }
         browser = IncomingSignalWebSocket([
             {'type': 'register', 'id': 'not-a-fingerprint'},
             {'type': 'register', 'id': '00:00:00:00:00:00:00:01'},
             valid_offer,
             malformed_offer,
-            spoofed_offer
+            spoofed_offer,
+            encrypted_signal,
+            mismatched_encrypted_signal,
         ])
         try:
             self.server.clients.clear()
@@ -860,6 +895,11 @@ class DiscoveryObjectServerTests(unittest.TestCase):
 
         offers = [message for message in recipient.messages if message.get('type') == 'offer']
         self.assertEqual(offers, [valid_offer])
+        encrypted_signals = [
+            message for message in recipient.messages
+            if message.get('type') == 'encrypted-signal'
+        ]
+        self.assertEqual(encrypted_signals, [encrypted_signal])
 
     def test_popular_peer_request_returns_correlated_protocol_response(self):
         self.store_object('popular-reply', 'mycelium.post', 'author', {'reply_to_author': 'popular-peer'})

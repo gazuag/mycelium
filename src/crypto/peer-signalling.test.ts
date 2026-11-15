@@ -182,7 +182,26 @@ describe('peer-assisted signaling envelopes', () => {
       { ...bob.identity, encryptionPrivateKey: mallory.identity.encryptionPrivateKey },
       alice.publicIdentity,
       { negotiationId, signalType: 'offer', replayGuard: new PeerSignalReplayGuard(), now }
-    )).rejects.toThrow('authentication failed');
+    )).rejects.toThrow('Local peer signal encryption key does not match identity');
+  });
+
+  it('rejects a local ECDH private key that does not match the signed identity', async () => {
+    const alice = await createPeer('Alice');
+    const bob = await createPeer('Bob');
+    const mismatchedPair = await generateEncryptionKeyPair();
+    const mismatchedIdentity = {
+      ...alice.identity,
+      encryptionPrivateKey: await exportEncryptionPrivateKey(mismatchedPair.privateKey)
+    };
+
+    await expect(createPeerSignalEnvelope(
+      mismatchedIdentity,
+      bob.publicIdentity,
+      negotiationId,
+      'offer',
+      { type: 'offer', sdp: 'v=0', negotiationId },
+      { now }
+    )).rejects.toThrow('Local peer signal encryption key does not match identity');
   });
 
   it('rejects modified ciphertext and metadata', async () => {

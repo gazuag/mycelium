@@ -32,35 +32,21 @@ afterEach(() => {
   vi.useRealTimers();
 });
 
-it('rotates the first candidate across successive rounds when no candidate is credible', async () => {
-  let coordinator: PeerRecoveryCoordinator;
-  const connectedPeers: string[] = [];
+it('preserves discovery order instead of applying usefulness-based ordering', async () => {
   const attempts: string[] = [];
-  coordinator = new PeerRecoveryCoordinator({
-    getConnectedPeers: () => connectedPeers,
-    getPreviouslyConnectedPeers: () => [],
-    preferredTarget: 1,
+  const { coordinator } = createCoordinator({
+    preferredTarget: 3,
     discoverOnlinePeers: async () => ['explore-c', 'explore-a', 'explore-b'],
-    getPeerUsefulnessEstimates: async () => [],
-    isAttemptInProgress: () => false,
     attemptPeer: async (peerId) => {
       attempts.push(peerId);
-      connectedPeers.push(peerId);
-      coordinator.notifyConnectivityChanged();
       return true;
     }
   });
 
   coordinator.notifyConnectivityChanged();
   await flushMicrotasks();
-  connectedPeers.length = 0;
-  coordinator.notifyConnectivityChanged();
-  await flushMicrotasks();
-  connectedPeers.length = 0;
-  coordinator.notifyConnectivityChanged();
-  await flushMicrotasks();
 
-  expect(attempts).toEqual(['explore-a', 'explore-b', 'explore-c']);
+  expect(attempts).toEqual(['explore-c', 'explore-a', 'explore-b']);
   coordinator.dispose();
 });
 
@@ -110,46 +96,6 @@ describe('PeerRecoveryCoordinator', () => {
     coordinator.notifyConnectivityChanged();
     await flushMicrotasks();
     expect(discoveries).toBe(2);
-    coordinator.dispose();
-  });
-
-  it('applies active-attempt and backoff filtering after rotating uncredible candidates', async () => {
-    vi.useFakeTimers();
-    let coordinator: PeerRecoveryCoordinator;
-    const connectedPeers: string[] = [];
-    const attempts: string[] = [];
-    coordinator = new PeerRecoveryCoordinator({
-      getConnectedPeers: () => connectedPeers,
-      getPreviouslyConnectedPeers: () => [],
-      preferredTarget: 1,
-      discoverOnlinePeers: async () => ['peer-c', 'peer-a', 'peer-b'],
-      getPeerUsefulnessEstimates: async () => [],
-      isAttemptInProgress: (peerId) => peerId === 'peer-c',
-      attemptPeer: async (peerId) => {
-        attempts.push(peerId);
-        if (peerId === 'peer-a') {
-          connectedPeers.push(peerId);
-          coordinator.notifyConnectivityChanged();
-          return true;
-        }
-        return false;
-      },
-      peerBackoffBaseMs: 100,
-      peerBackoffMaxMs: 100,
-      retryDelaysMs: [10]
-    });
-
-    coordinator.notifyConnectivityChanged();
-    await flushMicrotasks();
-    connectedPeers.length = 0;
-    coordinator.notifyConnectivityChanged();
-    await flushMicrotasks();
-    expect(attempts).toEqual(['peer-a', 'peer-b', 'peer-a']);
-
-    connectedPeers.length = 0;
-    coordinator.notifyConnectivityChanged();
-    await flushMicrotasks();
-    expect(attempts).toEqual(['peer-a', 'peer-b', 'peer-a', 'peer-a']);
     coordinator.dispose();
   });
 
@@ -310,77 +256,6 @@ describe('PeerRecoveryCoordinator', () => {
     coordinator.dispose();
   });
 
-  it('rotates exploration by peer identity when discovery order changes between rounds', async () => {
-    let coordinator: PeerRecoveryCoordinator;
-    let discoveryRound = 0;
-    const connectedPeers: string[] = [];
-    const attempts: string[] = [];
-    const candidates = [
-      ['explore-a', 'explore-b', 'credible'],
-      ['credible', 'explore-b', 'explore-a']
-    ];
-    coordinator = new PeerRecoveryCoordinator({
-      getConnectedPeers: () => connectedPeers,
-      getPreviouslyConnectedPeers: () => [],
-      preferredTarget: 1,
-      discoverOnlinePeers: async () => candidates[discoveryRound++],
-      getPeerUsefulnessEstimates: async () => [usefulness('credible', 0.9, 0.9)],
-      isAttemptInProgress: () => false,
-      attemptPeer: async (peerId) => {
-        attempts.push(peerId);
-        connectedPeers.push(peerId);
-        coordinator.notifyConnectivityChanged();
-        return true;
-      }
-    });
-
-    coordinator.notifyConnectivityChanged();
-    await flushMicrotasks();
-    connectedPeers.length = 0;
-    coordinator.notifyConnectivityChanged();
-    await flushMicrotasks();
-
-    expect(attempts).toEqual(['explore-a', 'explore-b']);
-    coordinator.dispose();
-  });
-
-  it('rotates the first credible candidate across successive recovery rounds', async () => {
-    let coordinator: PeerRecoveryCoordinator;
-    let discoveryRound = 0;
-    const connectedPeers: string[] = [];
-    const attempts: string[] = [];
-    coordinator = new PeerRecoveryCoordinator({
-      getConnectedPeers: () => connectedPeers,
-      getPreviouslyConnectedPeers: () => [],
-      preferredTarget: 1,
-      discoverOnlinePeers: async () => (
-        discoveryRound++ === 0
-          ? ['highest-score', 'lower-score']
-          : ['lower-score', 'highest-score']
-      ),
-      getPeerUsefulnessEstimates: async () => [
-        usefulness('highest-score', 0.95, 0.9),
-        usefulness('lower-score', 0.7, 0.8)
-      ],
-      isAttemptInProgress: () => false,
-      attemptPeer: async (peerId) => {
-        attempts.push(peerId);
-        connectedPeers.push(peerId);
-        coordinator.notifyConnectivityChanged();
-        return true;
-      }
-    });
-
-    coordinator.notifyConnectivityChanged();
-    await flushMicrotasks();
-    connectedPeers.length = 0;
-    coordinator.notifyConnectivityChanged();
-    await flushMicrotasks();
-
-    expect(attempts).toEqual(['highest-score', 'lower-score']);
-    coordinator.dispose();
-  });
-
   it('respects active checks and retry backoff while leaving skipped candidates eligible later', async () => {
     vi.useFakeTimers();
     let coordinator: PeerRecoveryCoordinator;
@@ -402,11 +277,6 @@ describe('PeerRecoveryCoordinator', () => {
         discoveryRound += 1;
         return ['backoff-peer', 'active-peer', 'available-peer'];
       },
-      getPeerUsefulnessEstimates: async () => [
-        usefulness('backoff-peer', 0.95, 0.9),
-        usefulness('active-peer', 0.9, 0.9),
-        usefulness('available-peer', 0.7, 0.8)
-      ],
       isAttemptInProgress: (peerId) => peerId === 'active-peer',
       attemptPeer: connect,
       peerBackoffBaseMs: 100,
@@ -437,70 +307,6 @@ describe('PeerRecoveryCoordinator', () => {
     coordinator.dispose();
   });
 
-  it('uses credible usefulness after discovery without bypassing active-attempt checks', async () => {
-    const attempts: string[] = [];
-    const estimates = [
-      usefulness('busy-peer', 0.9, 0.8),
-      usefulness('useful-peer', 0.8, 0.8)
-    ];
-    const { coordinator } = createCoordinator({
-      preferredTarget: 1,
-      discoverOnlinePeers: async () => ['busy-peer', 'useful-peer'],
-      getPeerUsefulnessEstimates: async () => estimates,
-      isAttemptInProgress: (peerId) => peerId === 'busy-peer',
-      attemptPeer: async (peerId) => {
-        attempts.push(peerId);
-        return false;
-      }
-    });
-
-    coordinator.notifyConnectivityChanged();
-    await flushMicrotasks();
-    expect(attempts).toEqual(['useful-peer']);
-    coordinator.dispose();
-  });
-
-  it('uses only current connected peers as the usefulness comparison set', async () => {
-    const connectedPeers = ['already-connected-peer'];
-    let receivedConnectedPeerIds: readonly string[] = [];
-    const { coordinator } = createCoordinator({
-      getConnectedPeers: () => connectedPeers,
-      preferredTarget: 3,
-      discoverOnlinePeers: async () => ['candidate-a', 'candidate-b'],
-      getPeerUsefulnessEstimates: async (peerIds, connectedPeerIds) => {
-        expect(peerIds).toEqual(['candidate-a', 'candidate-b']);
-        receivedConnectedPeerIds = connectedPeerIds;
-        return [];
-      }
-    });
-
-    coordinator.notifyConnectivityChanged();
-    await flushMicrotasks();
-
-    expect(receivedConnectedPeerIds).toEqual(['already-connected-peer']);
-    coordinator.dispose();
-  });
-
-  it('falls back to existing candidate order when usefulness estimation fails', async () => {
-    const attempts: string[] = [];
-    const errors: unknown[] = [];
-    const { coordinator } = createCoordinator({
-      preferredTarget: 1,
-      discoverOnlinePeers: async () => ['first-peer', 'second-peer'],
-      getPeerUsefulnessEstimates: async () => { throw new Error('IndexedDB unavailable'); },
-      onPeerUsefulnessError: (error) => errors.push(error),
-      attemptPeer: async (peerId) => {
-        attempts.push(peerId);
-        return false;
-      }
-    });
-
-    coordinator.notifyConnectivityChanged();
-    await flushMicrotasks();
-    expect(attempts).toEqual(['first-peer', 'second-peer']);
-    expect(errors).toHaveLength(1);
-    coordinator.dispose();
-  });
 });
 
 describe('prioritizePeerCandidates', () => {

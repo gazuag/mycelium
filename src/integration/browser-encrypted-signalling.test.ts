@@ -1,0 +1,296 @@
+import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
+import { createConnection, createServer } from 'node:net';
+import { existsSync } from 'node:fs';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
+import { expect, test, type BrowserContext, type Page } from '@playwright/test';
+
+const ROOT = process.cwd();
+
+async function findFreePort(): Promise<number> {
+  const server = createServer();
+  await new Promise<void>((resolveListen, reject) => {
+    server.once('error', reject);
+    server.listen(0, '127.0.0.1', resolveListen);
+  });
+  const address = server.address();
+  if (!address || typeof address === 'string') throw new Error('Could not allocate a local signalling port');
+  const port = address.port;
+  await new Promise<void>((resolveClose, reject) => {
+    server.close((error) => error ? reject(error) : resolveClose());
+  });
+  return port;
+}
+
+async function stopChild(child: ChildProcess): Promise<void> {
+  if (child.exitCode !== null || child.signalCode !== null) return;
+  const waitForExit = (timeoutMs: number) => new Promise<boolean>((resolveExit) => {
+    const timer = setTimeout(() => {
+      child.removeListener('exit', onExit);
+      resolveExit(false);
+    }, timeoutMs);
+    const onExit = () => {
+      clearTimeout(timer);
+      resolveExit(true);
+    };
+    child.once('exit', onExit);
+  });
+  const stopped = waitForExit(5_000);
+  child.kill('SIGTERM');
+  if (await stopped) return;
+  const killed = waitForExit(5_000);
+  child.kill('SIGKILL');
+  await killed;
+}
+
+function appendOutput(current: string, value: Buffer): string {
+  return `${current}${value.toString()}`.slice(-64_000);
+}
+
+async function waitForLocalSocket(port: number): Promise<void> {
+  const deadline = Date.now() + 15_000;
+  while (Date.now() < deadline) {
+    try {
+      await new Promise<void>((resolveConnect, reject) => {
+        const socket = createConnection(port, '127.0.0.1');
+        socket.once('connect', () => {
+          socket.destroy();
+          resolveConnect();
+        });
+        socket.once('error', reject);
+      });
+      return;
+    } catch {
+      await new Promise((resolveWait) => setTimeout(resolveWait, 100));
+    }
+  }
+  throw new Error('Local signalling server did not start');
+}
+
+async function state(page: Page) {
+  return page.evaluate(() => window.__MYCELIUM_E2E__?.state() ?? null);
+}
+
+async function chooseServerUseMode(page: Page, mode: 'server-assisted' | 'peer-only') {
+  await page.getByRole('button', { name: 'Settings', exact: true }).click();
+  await page.getByRole('radio', {
+    name: mode === 'peer-only' ? 'Peer-only (testing)' : 'Server-assisted (default)'
+  }).check();
+}
+
+test('two browsers establish a direct data channel using encrypted WebSocket signalling', async ({ browser, baseURL }, testInfo) => {
+  const temporaryDirectory = await mkdtemp(join(tmpdir(), 'mycelium-browser-encrypted-signalling-'));
+  let signalServer: ChildProcess | undefined;
+  const contexts: BrowserContext[] = [];
+
+  try {
+    const port = await findFreePort();
+    const certificatePath = join(temporaryDirectory, 'server.crt');
+    const privateKeyPath = join(temporaryDirectory, 'server.key');
+    const databasePath = join(temporaryDirectory, 'discovery.sqlite');
+    const certificate = spawnSync('openssl', [
+      'req', '-x509', '-newkey', 'rsa:2048', '-nodes',
+      '-keyout', privateKeyPath,
+      '-out', certificatePath,
+      '-days', '1',
+      '-subj', '/CN=localhost'
+    ], { cwd: ROOT, encoding: 'utf8' });
+    if (certificate.status !== 0) {
+      throw new Error(`Could not create temporary signalling TLS certificate:\n${certificate.stderr}`);
+    }
+
+    const projectPython = resolve(ROOT, '.venv/bin/python');
+    const python = process.env.MYCELIUM_PYTHON ?? (existsSync(projectPython) ? projectPython : 'python3');
+    const serverDirectory = resolve(ROOT, 'mycelium-server');
+    const startedServer = spawn(python, [resolve(serverDirectory, 'server.py')], {
+      cwd: serverDirectory,
+      env: {
+        ...process.env,
+        SIGNAL_HOST: '127.0.0.1',
+        SIGNAL_PORT: String(port),
+        DISCOVERY_DB_PATH: databasePath,
+        TLS_CERT_PATH: certificatePath,
+        TLS_KEY_PATH: privateKeyPath
+      },
+      stdio: ['ignore', 'pipe', 'pipe']
+    });
+    signalServer = startedServer;
+    if (!startedServer.stdout || !startedServer.stderr) {
+      throw new Error('Local signalling server process did not expose output streams');
+    }
+    let signalOutput = '';
+    startedServer.stdout.on('data', (data: Buffer) => { signalOutput = appendOutput(signalOutput, data); });
+    startedServer.stderr.on('data', (data: Buffer) => { signalOutput = appendOutput(signalOutput, data); });
+
+    const signalUrl = `wss://localhost:${port}`;
+    await waitForLocalSocket(port);
+    const pages: Page[] = [];
+    for (let index = 0; index < 2; index += 1) {
+      const context = await browser.newContext({ ignoreHTTPSErrors: true });
+      contexts.push(context);
+      const page = await context.newPage();
+      pages.push(page);
+      await page.addInitScript((url) => {
+        const socketUrls: string[] = [];
+        const NativeWebSocket = window.WebSocket;
+        const TrackedWebSocket = new Proxy(NativeWebSocket, {
+          construct(target, args) {
+            if (String(args[0]).startsWith(url)) socketUrls.push(String(args[0]));
+            return Reflect.construct(target, args);
+          }
+        });
+        Object.assign(globalThis, {
+          VITE_SIGNAL_SERVER_URL: url,
+          __SIGNAL_WS_CREATIONS__: socketUrls,
+          WebSocket: TrackedWebSocket
+        });
+        const messages: string[] = [];
+        Object.assign(globalThis, { __SIGNAL_WS_MESSAGES__: messages });
+        const send = WebSocket.prototype.send;
+        WebSocket.prototype.send = function (data: string | ArrayBufferLike | Blob | ArrayBufferView) {
+          Object.assign(globalThis, { __SIGNAL_WS__: this });
+          if (typeof data === 'string') messages.push(data);
+          return send.call(this, data);
+        };
+      }, signalUrl);
+      await page.goto(baseURL ?? 'http://127.0.0.1:8080');
+      await page.waitForFunction(() => {
+        const current = window.__MYCELIUM_E2E__?.state();
+        return current?.signallingStatus === 'connected' && Boolean(current.identityId);
+      });
+      await page.getByRole('button', { name: 'Close welcome' }).click();
+    }
+
+    const pageA = pages[0]!;
+    const pageB = pages[1]!;
+    const peerA = (await state(pageA))?.identityId;
+    const peerB = (await state(pageB))?.identityId;
+    if (!peerA || !peerB) throw new Error('Browser identities were not initialized');
+    expect((await state(pageA))?.serverUseMode).toBe('server-assisted');
+    const profileA = await pageA.evaluate((peerId) => window.__MYCELIUM_E2E__?.identityProfile(peerId), peerA);
+    const profileB = await pageB.evaluate((peerId) => window.__MYCELIUM_E2E__?.identityProfile(peerId), peerB);
+    await pageA.evaluate(({ profile, peerId }) => window.__MYCELIUM_E2E__?.cacheIdentityProfile(profile, peerId), {
+      profile: profileB,
+      peerId: peerB
+    });
+
+    await pageA.evaluate((peerId) => window.__MYCELIUM_E2E__?.connectPeer(peerId), peerB);
+    await expect.poll(async () => (await state(pageA))?.activePeerAttemptIds.includes(peerB) ?? false).toBe(true);
+    await expect.poll(async () => (await state(pageB))?.logs.join('\n') ?? '', {
+      timeout: 15_000
+    }).toMatch(new RegExp(`No valid, unexpired signed identity profile is available for ${peerA}`));
+    await chooseServerUseMode(pageA, 'peer-only');
+    await expect.poll(async () => (await state(pageA))?.serverUseMode).toBe('peer-only');
+    await expect.poll(async () => (await state(pageA))?.activePeerAttemptIds.includes(peerB) ?? false, {
+      timeout: 10_000
+    }).toBe(false);
+    await expect.poll(async () => (await state(pageA))?.signallingStatus).toBe('disabled');
+    const socketCreationCount = await pageA.evaluate(() =>
+      (globalThis as typeof globalThis & { __SIGNAL_WS_CREATIONS__?: string[] }).__SIGNAL_WS_CREATIONS__?.length ?? 0
+    );
+    await pageA.waitForTimeout(3_500);
+    expect((await state(pageA))?.signallingStatus).toBe('disabled');
+    expect(await pageA.evaluate(() =>
+      (globalThis as typeof globalThis & { __SIGNAL_WS_CREATIONS__?: string[] }).__SIGNAL_WS_CREATIONS__?.length ?? 0
+    )).toBe(socketCreationCount);
+    const peerOnlyConnectionError = await pageA.evaluate(async (peerId) => {
+      try {
+        await window.__MYCELIUM_E2E__?.connectPeer(peerId);
+        return '';
+      } catch (error) {
+        return error instanceof Error ? error.message : String(error);
+      }
+    }, peerB);
+    expect(peerOnlyConnectionError).toBe('Signalling is not connected');
+
+    await chooseServerUseMode(pageA, 'server-assisted');
+    await expect.poll(async () => (await state(pageA))?.signallingStatus, {
+      timeout: 15_000
+    }).toBe('connected');
+    expect((await state(pageA))?.serverUseMode).toBe('server-assisted');
+    expect(await pageA.evaluate(() =>
+      (globalThis as typeof globalThis & { __SIGNAL_WS_CREATIONS__?: string[] }).__SIGNAL_WS_CREATIONS__?.length ?? 0
+    )).toBe(socketCreationCount + 1);
+
+    await pageB.evaluate(({ profile, peerId }) => window.__MYCELIUM_E2E__?.cacheIdentityProfile(profile, peerId), {
+      profile: profileA,
+      peerId: peerA
+    });
+
+    await pageA.evaluate((peerId) => window.__MYCELIUM_E2E__?.connectPeer(peerId), peerB);
+    await expect.poll(async () => (await state(pageA))?.connectedPeers.includes(peerB) ?? false, {
+      timeout: 45_000
+    }).toBe(true);
+    await expect.poll(async () => (await state(pageB))?.connectedPeers.includes(peerA) ?? false, {
+      timeout: 45_000
+    }).toBe(true);
+
+    for (const page of pages) {
+      const rawSignals = await page.evaluate(() => {
+        const values = (globalThis as typeof globalThis & { __SIGNAL_WS_MESSAGES__?: string[] }).__SIGNAL_WS_MESSAGES__ ?? [];
+        return values.map((value) => {
+          try { return JSON.parse(value); } catch { return null; }
+        }).filter((value) => value?.type === 'encrypted-signal' || value?.type === 'offer' || value?.type === 'answer' || value?.type === 'ice-candidate');
+      });
+      expect(rawSignals.length).toBeGreaterThan(0);
+      expect(rawSignals.every((message) => message.type === 'encrypted-signal')).toBe(true);
+      expect(JSON.stringify(rawSignals)).not.toContain('v=0');
+      expect(JSON.stringify(rawSignals)).not.toContain('candidate:');
+    }
+
+    const sentSignalTypes = await Promise.all(pages.map((page) => page.evaluate(() => {
+      const values = (globalThis as typeof globalThis & { __SIGNAL_WS_MESSAGES__?: string[] }).__SIGNAL_WS_MESSAGES__ ?? [];
+      return values.map((value) => {
+        try { return JSON.parse(value); } catch { return null; }
+      }).filter((value) => value?.type === 'encrypted-signal').map((value) => value.signalType);
+    })));
+    expect(new Set(sentSignalTypes.flat())).toEqual(new Set(['offer', 'answer', 'ice-candidate']));
+
+    await testInfo.attach('browser-a-log', {
+      body: (await state(pageA))?.logs.join('\n') ?? '',
+      contentType: 'text/plain'
+    });
+    await testInfo.attach('browser-b-log', {
+      body: (await state(pageB))?.logs.join('\n') ?? '',
+      contentType: 'text/plain'
+    });
+    await expect.poll(async () => `${(await state(pageA))?.logs.join('\n')}\n${(await state(pageB))?.logs.join('\n')}`, {
+      timeout: 15_000
+    }).toMatch(/Received authenticated profile metadata revision \d+ from/);
+    await testInfo.attach('browser-log', {
+      body: `${(await state(pageA))?.logs.join('\n')}\n${(await state(pageB))?.logs.join('\n')}`,
+      contentType: 'text/plain'
+    });
+    expect(signalOutput).not.toContain('v=0');
+    expect(signalOutput).not.toContain('candidate:');
+    const combinedLogs = `${(await state(pageA))?.logs.join('\n')}\n${(await state(pageB))?.logs.join('\n')}`;
+    expect(combinedLogs).not.toContain('candidate:');
+
+    const authenticatedProfileLogCount = (await state(pageB))?.logs
+      .filter((entry) => entry.includes(`Received authenticated profile metadata revision `) && entry.endsWith(` from ${peerA}`))
+      .length ?? 0;
+    await chooseServerUseMode(pageA, 'peer-only');
+    await expect.poll(async () => (await state(pageA))?.signallingStatus).toBe('disabled');
+    await expect.poll(async () => (await state(pageA))?.connectedPeers.includes(peerB) ?? false).toBe(true);
+    await pageA.evaluate((peerId) => window.__MYCELIUM_E2E__?.sendAuthenticatedProfile(peerId), peerB);
+    await expect.poll(async () => (await state(pageB))?.logs
+      .filter((entry) => entry.includes('Received authenticated profile metadata revision ') && entry.endsWith(` from ${peerA}`))
+      .length ?? 0).toBeGreaterThan(authenticatedProfileLogCount);
+
+    await pageA.reload();
+    await pageA.waitForFunction((expectedPeerId) => {
+      const current = window.__MYCELIUM_E2E__?.state();
+      return current?.identityId === expectedPeerId
+        && current.serverUseMode === 'peer-only'
+        && current.signallingStatus === 'disabled';
+    }, peerA);
+    expect(await pageA.evaluate(() =>
+      (globalThis as typeof globalThis & { __SIGNAL_WS_CREATIONS__?: string[] }).__SIGNAL_WS_CREATIONS__ ?? []
+    )).toEqual([]);
+  } finally {
+    await Promise.all(contexts.map((context) => context.close()));
+    if (signalServer) await stopChild(signalServer);
+    await rm(temporaryDirectory, { recursive: true, force: true });
+  }
+});

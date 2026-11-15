@@ -1,5 +1,11 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { requestOnlinePeerList, resolveOnlinePeerList, resolveSignalServerUrl } from './signalling';
+import fixture from '../../tests/fixtures/network-contract.json';
+import {
+  connectToSignalling,
+  requestOnlinePeerList,
+  resolveOnlinePeerList,
+  resolveSignalServerUrl
+} from './signalling';
 
 const DEFAULT_SIGNAL_URL = 'wss://discover.unfilter.ing:8443';
 
@@ -47,6 +53,37 @@ describe('online peer-list signalling', () => {
     expect(sentMessages[0]).toMatchObject({
       type: 'peer-list-request',
       id: 'local-peer'
+    });
+
+    describe('browser signalling wire parser', () => {
+      it('accepts encrypted signal envelopes and drops legacy plaintext signals', () => {
+        class StubWebSocket extends EventTarget {
+          static readonly OPEN = 1;
+          readonly send = vi.fn();
+          readonly url: string;
+          readyState = StubWebSocket.OPEN;
+
+          constructor(url: string) {
+            super();
+            this.url = url;
+          }
+        }
+
+        vi.stubGlobal('WebSocket', StubWebSocket);
+        const onMessage = vi.fn();
+        const warning = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+        const socket = connectToSignalling('00:00:00:00:00:00:00:01', onMessage) as unknown as StubWebSocket;
+        socket.dispatchEvent(new Event('open'));
+        socket.dispatchEvent(new MessageEvent('message', {
+          data: JSON.stringify(fixture.signals[0].message)
+        }));
+        expect(onMessage).not.toHaveBeenCalled();
+
+        const encrypted = fixture.encryptedSignals[0].message;
+        socket.dispatchEvent(new MessageEvent('message', { data: JSON.stringify(encrypted) }));
+        expect(onMessage).toHaveBeenCalledWith(encrypted);
+        expect(warning).toHaveBeenCalledWith('Ignoring unencrypted peer signalling message');
+      });
     });
     expect(resolveOnlinePeerList({
       type: 'peer-list',

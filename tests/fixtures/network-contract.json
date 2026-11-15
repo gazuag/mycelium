@@ -135,6 +135,54 @@
       }
     }
   ],
+  "encryptedSignals": [
+    {
+      "valid": true,
+      "message": {
+        "type": "encrypted-signal",
+        "from": "00:00:00:00:00:00:00:01",
+        "to": "FF:FF:FF:FF:FF:FF:FF:FE",
+        "negotiationId": "offer-lower",
+        "signalType": "offer",
+        "envelope": {
+          "protocol": "mycelium-peer-signal-envelope-v1",
+          "version": 1,
+          "origin": "00:00:00:00:00:00:00:01",
+          "destination": "FF:FF:FF:FF:FF:FF:FF:FE",
+          "negotiationId": "offer-lower",
+          "signalType": "offer",
+          "expiresAt": "2026-11-09T00:00:30.000Z",
+          "messageId": "00000000000000000000000000000001",
+          "nonce": "AAAAAAAAAAAAAAAA",
+          "ciphertext": "AAAAAAAAAAAAAAAAAAAAAA==",
+          "signature": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=="
+        }
+      }
+    },
+    {
+      "valid": false,
+      "message": {
+        "type": "encrypted-signal",
+        "from": "00:00:00:00:00:00:00:01",
+        "to": "FF:FF:FF:FF:FF:FF:FF:FE",
+        "negotiationId": "offer-lower",
+        "signalType": "offer",
+        "envelope": {
+          "protocol": "mycelium-peer-signal-envelope-v1",
+          "version": 1,
+          "origin": "00:00:00:00:00:00:00:01",
+          "destination": "FF:FF:FF:FF:FF:FF:FF:FD",
+          "negotiationId": "offer-lower",
+          "signalType": "offer",
+          "expiresAt": "2026-11-09T00:00:30.000Z",
+          "messageId": "00000000000000000000000000000002",
+          "nonce": "AAAAAAAAAAAAAAAA",
+          "ciphertext": "AAAAAAAAAAAAAAAAAAAAAA==",
+          "signature": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=="
+        }
+      }
+    }
+  ],
   "packets": [
     {
       "valid": true,

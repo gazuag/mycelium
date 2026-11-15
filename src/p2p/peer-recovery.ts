@@ -10,11 +10,6 @@ export interface PeerRecoveryOptions {
   readonly getPendingPeerIds?: () => readonly string[];
   readonly getPreviouslyConnectedPeers: () => readonly PreviouslyConnectedPeer[];
   readonly discoverOnlinePeers: () => Promise<readonly string[]>;
-  readonly getPeerUsefulnessEstimates?: (
-    peerIds: readonly string[],
-    connectedPeerIds: readonly string[]
-  ) => Promise<readonly PeerUsefulnessEstimate[]>;
-  readonly onPeerUsefulnessError?: (error: unknown) => void;
   readonly isAttemptInProgress: (peerId: string) => boolean;
   readonly attemptPeer: (peerId: string) => Promise<boolean>;
   readonly preferredTarget?: number;
@@ -40,11 +35,6 @@ export const MIN_USEFULNESS_SELECTION_CONFIDENCE = 0.5;
 interface PeerCandidateRotation {
   lastExplorationPeerId?: string;
   lastCrediblePeerId?: string;
-}
-
-interface PeerCandidateGroups {
-  explorationPeerIds: ReadonlySet<string>;
-  crediblePeerIds: ReadonlySet<string>;
 }
 
 export function prioritizePeerCandidates(
@@ -106,12 +96,6 @@ function rotateAfterPeer(peerIds: readonly string[], previousPeerId?: string): s
   return [...peerIds.slice(nextIndex), ...peerIds.slice(0, nextIndex)];
 }
 
-function isCredibleUsefulness(estimate: PeerUsefulnessEstimate | undefined): estimate is PeerUsefulnessEstimate {
-  return estimate !== undefined
-    && estimate.confidence >= MIN_USEFULNESS_SELECTION_CONFIDENCE
-  && estimate.novel_object_weight > 0;
-}
-
 export class PeerConnectionCapacity {
   private readonly getConnectedPeers: () => readonly string[];
   private readonly hardMaximum: number;
@@ -164,7 +148,6 @@ export class PeerRecoveryCoordinator {
   private readonly options: PeerRecoveryOptions;
   private readonly inFlight = new Map<string, Promise<void>>();
   private readonly failures = new Map<string, PeerFailure>();
-  private readonly candidateRotation: PeerCandidateRotation = {};
   private active = false;
   private running = false;
   private pendingRun = false;
@@ -247,7 +230,6 @@ export class PeerRecoveryCoordinator {
       const tried = new Set<string>();
       const remaining: string[] = [];
       let discoveryComplete = false;
-      let candidateGroups: PeerCandidateGroups | undefined;
       const discovery = this.options.discoverOnlinePeers()
         .catch(() => [] as readonly string[])
         .then(async (onlinePeers) => {
@@ -260,33 +242,11 @@ export class PeerRecoveryCoordinator {
           const prioritizedOnlinePeers = [...new Set(discoveredCandidates)].filter((peerId) => (
             !tried.has(peerId) && !this.inFlight.has(peerId)
           ));
-          let orderedCandidates = prioritizedOnlinePeers;
-          if (this.options.getPeerUsefulnessEstimates && orderedCandidates.length > 1) {
-            try {
-              const connectedPeerIds = [...new Set(this.options.getConnectedPeers())];
-              const estimates = await this.options.getPeerUsefulnessEstimates(
-                orderedCandidates,
-                connectedPeerIds
-              );
-              const estimatesByPeer = new Map(estimates.map((estimate) => [estimate.peer_id, estimate]));
-              candidateGroups = {
-                explorationPeerIds: new Set(orderedCandidates.filter((peerId) => (
-                  !isCredibleUsefulness(estimatesByPeer.get(peerId))
-                ))),
-                crediblePeerIds: new Set(orderedCandidates.filter((peerId) => (
-                  isCredibleUsefulness(estimatesByPeer.get(peerId))
-                )))
-              };
-              orderedCandidates = prioritizePeerCandidates(orderedCandidates, estimates, this.candidateRotation);
-            } catch (error) {
-              this.options.onPeerUsefulnessError?.(error);
-            }
-          }
-          remaining.push(...orderedCandidates);
+          remaining.push(...prioritizedOnlinePeers);
         });
 
       while (this.isCurrent(generation) && this.hasCapacityToFill()) {
-        this.fillAttemptQueue(remaining, tried, undefined, candidateGroups);
+        this.fillAttemptQueue(remaining, tried);
         if (discoveryComplete && remaining.length === 0 && this.inFlight.size === 0) break;
 
         const pending: Promise<unknown>[] = [...this.inFlight.values()];
@@ -314,8 +274,7 @@ export class PeerRecoveryCoordinator {
   private fillAttemptQueue(
     remaining: string[],
     tried: Set<string>,
-    concurrencyLimit?: number,
-    candidateGroups?: PeerCandidateGroups
+    concurrencyLimit?: number
   ): void {
     const configuredLimit = normalizePositiveInteger(
       this.options.maxConcurrentAttempts,
@@ -333,11 +292,6 @@ export class PeerRecoveryCoordinator {
         || this.options.getConnectedPeers().includes(peerId)
         || this.options.isAttemptInProgress(peerId) || !this.canAttempt(peerId)) continue;
       tried.add(peerId);
-      if (candidateGroups?.explorationPeerIds.has(peerId)) {
-        this.candidateRotation.lastExplorationPeerId = peerId;
-      } else if (candidateGroups?.crediblePeerIds.has(peerId)) {
-        this.candidateRotation.lastCrediblePeerId = peerId;
-      }
       this.startAttempt(peerId);
     }
   }

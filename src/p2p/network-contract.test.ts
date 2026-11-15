@@ -5,6 +5,8 @@ import { deriveFingerprint } from '../crypto/identity';
 import { canonicalize, canonicalizeV3, isMyceliumPacket, isPeerFingerprint } from './protocol';
 import {
   isNegotiationId,
+  isEncryptedPeerSignalMessage,
+  OrderedSignalQueue,
   isPeerSignalMessage,
   shouldYieldToRemoteOffer
 } from './signalling';
@@ -29,6 +31,9 @@ describe('shared networking contract fixtures', () => {
     for (const signal of fixture.signals) {
       expect(isPeerSignalMessage(signal.message)).toBe(signal.valid);
     }
+    for (const signal of fixture.encryptedSignals) {
+      expect(isEncryptedPeerSignalMessage(signal.message)).toBe(signal.valid);
+    }
     const tooLong = {
       ...fixture.signals[0].message,
       payload: { ...fixture.signals[0].message.payload, negotiationId: 'n'.repeat(129) }
@@ -41,6 +46,32 @@ describe('shared networking contract fixtures', () => {
     expect(shouldYieldToRemoteOffer(lowerPeerId, higherPeerId)).toBe(false);
     expect(shouldYieldToRemoteOffer(higherPeerId, lowerPeerId)).toBe(true);
     expect(lowerNegotiationId).toBe(winningNegotiationId);
+  });
+
+  it('orders asynchronous signalling work and continues after a failed item', async () => {
+    const queue = new OrderedSignalQueue();
+    const events: string[] = [];
+    let releaseFirst!: () => void;
+    const first = queue.enqueue(async () => {
+      events.push('first-start');
+      await new Promise<void>((resolve) => { releaseFirst = resolve; });
+      events.push('first-end');
+    });
+    const failed = queue.enqueue(async () => {
+      events.push('failed-item');
+      throw new Error('expected failure');
+    });
+    const third = queue.enqueue(async () => {
+      events.push('third-item');
+    });
+
+    await Promise.resolve();
+    expect(events).toEqual(['first-start']);
+    releaseFirst();
+    await first;
+    await expect(failed).rejects.toThrow('expected failure');
+    await third;
+    expect(events).toEqual(['first-start', 'first-end', 'failed-item', 'third-item']);
   });
 
   it('accepts and serializes the shared Mycelium packet fixtures consistently', async () => {

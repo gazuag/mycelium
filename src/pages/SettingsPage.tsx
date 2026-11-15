@@ -10,6 +10,7 @@ import {
 import { DEFAULT_EXTERNAL_IMAGE_LIMIT_MB, MAX_EXTERNAL_IMAGE_LIMIT_MB } from '../markdown/external-content';
 import { webPushManager, type WebPushStatus } from '../services/web-push';
 import type { WebPushNotificationCategory, WebPushNotificationPreferences } from '../services/web-push-notifications';
+import type { ServerUseMode } from '../p2p/server-use-mode';
 
 interface SettingsPageProps {
   identityId: string;
@@ -22,6 +23,8 @@ interface SettingsPageProps {
   discoveryEndpoint: string;
   connectionStatus: string;
   signallingStatus: string;
+  serverUseMode: ServerUseMode;
+  onSaveServerUseMode: (mode: ServerUseMode) => boolean;
   connectedPeers: number;
   syncStatus: string;
   recommendationFrequency: number;
@@ -61,6 +64,8 @@ export function SettingsPage({
   discoveryEndpoint,
   connectionStatus,
   signallingStatus,
+  serverUseMode,
+  onSaveServerUseMode,
   connectedPeers,
   syncStatus,
   recommendationFrequency,
@@ -96,6 +101,7 @@ export function SettingsPage({
   const [frequencyError, setFrequencyError] = useState('');
   const [frequencySaveStatus, setFrequencySaveStatus] = useState('');
   const [publishSettingError, setPublishSettingError] = useState('');
+  const [serverUseModeError, setServerUseModeError] = useState('');
   const [objectStorageLimitDraft, setObjectStorageLimitDraft] = useState(String(objectStorageLimitMb));
   const [objectStorageLimitError, setObjectStorageLimitError] = useState('');
   const [objectStorageLimitSaveStatus, setObjectStorageLimitSaveStatus] = useState('');
@@ -260,6 +266,47 @@ export function SettingsPage({
       <div className="card">
         <section>
           <h3>Settings</h3>
+        </section>
+
+        <section aria-labelledby="connection-mode-heading">
+          <h3 id="connection-mode-heading">Connection mode</h3>
+          <label className="checkbox-row">
+            <input
+              type="radio"
+              name="server-use-mode"
+              value="server-assisted"
+              checked={serverUseMode === 'server-assisted'}
+              onChange={() => setServerUseModeError(
+                onSaveServerUseMode('server-assisted')
+                  ? ''
+                  : 'Connection mode could not be saved.'
+              )}
+            />
+            <span>Server-assisted (default)</span>
+          </label>
+          <label className="checkbox-row">
+            <input
+              type="radio"
+              name="server-use-mode"
+              value="peer-only"
+              checked={serverUseMode === 'peer-only'}
+              onChange={() => setServerUseModeError(
+                onSaveServerUseMode('peer-only')
+                  ? ''
+                  : 'Connection mode could not be saved.'
+              )}
+            />
+            <span>Peer-only (testing)</span>
+          </label>
+          {serverUseModeError ? <p className="note" role="alert">{serverUseModeError}</p> : null}
+          <p className="note">
+            {serverUseMode === 'peer-only'
+              ? 'The signalling and discovery server is disabled. Existing direct peer connections remain available, but new connections and reconnections that need server signalling will not work.'
+              : 'The signalling server provides peer presence, connection setup, and discovery.'}
+          </p>
+          <p className="note">
+            Switching to peer-only closes the signalling socket and cancels pending negotiations. Established direct data channels are kept open. Switching back reconnects to the server; retry any cancelled connection attempt.
+          </p>
         </section>
 
         <section aria-labelledby="post-publishing-settings-heading">

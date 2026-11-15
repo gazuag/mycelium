@@ -1,4 +1,4 @@
-import { shouldYieldToRemoteOffer, type PeerSignalMessage, type SignalMessage } from './signalling';
+import { shouldYieldToRemoteOffer, type PeerSignalMessage } from './signalling';
 import type { ConnectionState, PeerMetadata } from '../types';
 import { buildPacket, createPacketId, isMyceliumPacket, type MyceliumPacket, type PacketSigner } from './protocol';
 import { MAX_FEED_PAGE_SIZE } from '../object-layer/feed-page';
@@ -68,7 +68,7 @@ export class PeerConnectionManager {
   private onMetadata: (peerId: string, metadata: PeerMetadata, packet?: MyceliumPacket) => void;
   private onRequestPosts: (peerId: string, since?: string | null, limit?: number, after?: FeedCursor | null, requestId?: string) => void;
   private onObjectsBatch: (peerId: string, objects: DistributedObject[], page?: FeedPageMetadata) => void;
-  private onSignal: (message: SignalMessage) => void;
+  private onSignal: (message: PeerSignalMessage, socket?: WebSocket) => void | Promise<void>;
   private onOpen: (peerId: string) => void;
   private onClose: (peerId: string) => void;
   private onEvent: (peerId: string, event: string) => void;
@@ -89,6 +89,9 @@ export class PeerConnectionManager {
   private connectionEstablishedAt = 0;
   private isOfferer = false;
   private signalProcessing: Promise<void> = Promise.resolve();
+  private signallingSocket: WebSocket | null = null;
+  private localDescriptionSignalPending = false;
+  private pendingLocalIceSignals: PeerSignalMessage[] = [];
   private destroyed = false;
   private awaitingIncomingChannel = false;
   private offerRecoveryTimerId: ReturnType<typeof globalThis.setTimeout> | null = null;
@@ -99,7 +102,7 @@ export class PeerConnectionManager {
   constructor(
     localId: string,
     onState: (peerId: string, state: ConnectionState) => void,
-    onSignal: (message: SignalMessage) => void,
+    onSignal: (message: PeerSignalMessage, socket?: WebSocket) => void | Promise<void>,
     onObject: (peerId: string, object: DistributedObject) => void,
     onMetadata: (peerId: string, metadata: PeerMetadata, packet?: MyceliumPacket) => void,
     onRequestPosts: (peerId: string, since?: string | null, limit?: number, after?: FeedCursor | null, requestId?: string) => void,
@@ -147,14 +150,13 @@ export class PeerConnectionManager {
       const negotiationId = this.activeNegotiationId ?? '<none>';
       if (event.candidate) {
         const candidateType = getCandidateType(event.candidate.candidate);
-        const info = describeCandidate(event.candidate.candidate, event.candidate);
-        this.onEvent(peerId, `${this.connectionLabel()} Local ICE candidate ready connectionId=${this.localConnectionId} negotiationId=${negotiationId} type=${candidateType} protocol=${event.candidate.protocol ?? 'unknown'} address=${event.candidate.address ?? '<hidden>'} port=${event.candidate.port ?? '<unknown>'} ${info} elapsed=${this.connectionElapsed()}`);
+        this.onEvent(peerId, `${this.connectionLabel()} Local ICE candidate ready connectionId=${this.localConnectionId} negotiationId=${negotiationId} type=${candidateType} elapsed=${this.connectionElapsed()}`);
       } else {
         this.onEvent(peerId, `${this.connectionLabel()} Local ICE candidate gathering complete connectionId=${this.localConnectionId} negotiationId=${negotiationId} iceGathering=${pc.iceGatheringState} iceConnection=${pc.iceConnectionState} connection=${pc.connectionState} signaling=${pc.signalingState} elapsed=${this.connectionElapsed()}`);
       }
       if (event.candidate && this.remoteId) {
-        this.onEvent(peerId, `${this.connectionLabel()} sending local ICE candidate via signalling connectionId=${this.localConnectionId} negotiationId=${negotiationId} ${describeCandidate(event.candidate.candidate, event.candidate)}`);
-        this.onSignal({
+        this.onEvent(peerId, `${this.connectionLabel()} sending local ICE candidate via signalling connectionId=${this.localConnectionId} negotiationId=${negotiationId}`);
+        this.queueLocalIceSignal({
           type: 'ice-candidate',
           from: this.localId,
           to: this.remoteId,
@@ -162,7 +164,7 @@ export class PeerConnectionManager {
         });
       } else if (!event.candidate && this.remoteId) {
         this.onEvent(peerId, `${this.connectionLabel()} sending end-of-candidates marker via signalling connectionId=${this.localConnectionId} negotiationId=${negotiationId}`);
-        this.onSignal({
+        this.queueLocalIceSignal({
           type: 'ice-candidate',
           from: this.localId,
           to: this.remoteId,
@@ -240,13 +242,9 @@ export class PeerConnectionManager {
     try {
       const stats = await pc.getStats();
       const pairs: CandidatePairStats[] = [];
-      const candidates = new Map<string, CandidateStats>();
       stats.forEach((report) => {
         if (report.type === 'candidate-pair') {
           pairs.push({ ...report, ...(report as CandidatePairStats) } as CandidatePairStats);
-        }
-        if (report.type === 'local-candidate' || report.type === 'remote-candidate') {
-          candidates.set(report.id, report as CandidateStats);
         }
       });
       if (pairs.length === 0) {
@@ -255,15 +253,13 @@ export class PeerConnectionManager {
       }
       this.onEvent(peerId, `${this.connectionLabel()} ICE stats snapshot state=${iceState} candidatePairs=${pairs.length} connectionId=${this.localConnectionId} negotiationId=${this.activeNegotiationId ?? '<none>'} iceGathering=${pc.iceGatheringState} iceConnection=${pc.iceConnectionState} connection=${pc.connectionState} signaling=${pc.signalingState} dataChannel=${this.dataChannel?.readyState ?? 'none'} ${describeSctp(pc)}`);
       for (const pair of pairs) {
-        const local = candidates.get(pair.localCandidateId);
-        const remote = candidates.get(pair.remoteCandidateId);
         const selected = pair.selected === true || (pair.state === 'succeeded' && pair.nominated === true);
         const rtt = pair.currentRoundTripTime === undefined && pair.totalRoundTripTime === undefined
           ? ''
           : ` rtt=${pair.currentRoundTripTime === undefined ? '?' : `${pair.currentRoundTripTime}s`} totalRtt=${pair.totalRoundTripTime === undefined ? '?' : `${pair.totalRoundTripTime}s`}`;
         const requestCounts = ` requestsSent=${pair.requestsSent ?? '?'} requestsReceived=${pair.requestsReceived ?? '?'} responsesSent=${pair.responsesSent ?? '?'} responsesReceived=${pair.responsesReceived ?? '?'}`;
         const priority = ` priority=${pair.priority ?? '?'}`;
-        this.onEvent(peerId, `${this.connectionLabel()} ICE stats state=${iceState} ${selected ? 'selected ' : ''}candidate pair id=${pair.id ?? '<unknown>'} state=${pair.state} nominated=${pair.nominated === true} selected=${selected}${priority} localCandidateId=${pair.localCandidateId} remoteCandidateId=${pair.remoteCandidateId} local=${formatCandidate(local)} remote=${formatCandidate(remote)}${rtt}${requestCounts}${formatPairError(pair)} connectionId=${this.localConnectionId} negotiationId=${this.activeNegotiationId ?? '<none>'} iceGathering=${pc.iceGatheringState} iceConnection=${pc.iceConnectionState} connection=${pc.connectionState} signaling=${pc.signalingState} dataChannel=${this.dataChannel?.readyState ?? 'none'} ${describeSctp(pc)}`);
+        this.onEvent(peerId, `${this.connectionLabel()} ICE stats state=${iceState} ${selected ? 'selected ' : ''}candidate pair id=${pair.id ?? '<unknown>'} state=${pair.state} nominated=${pair.nominated === true} selected=${selected}${priority}${rtt}${requestCounts}${formatPairError(pair)} connectionId=${this.localConnectionId} negotiationId=${this.activeNegotiationId ?? '<none>'} iceGathering=${pc.iceGatheringState} iceConnection=${pc.iceConnectionState} connection=${pc.connectionState} signaling=${pc.signalingState} dataChannel=${this.dataChannel?.readyState ?? 'none'} ${describeSctp(pc)}`);
       }
     } catch (error) {
       this.onEvent(peerId, `${this.connectionLabel()} ICE stats unavailable connectionId=${this.localConnectionId} negotiationId=${this.activeNegotiationId ?? '<none>'}: ${error instanceof Error ? error.message : String(error)}`);
@@ -606,6 +602,7 @@ export class PeerConnectionManager {
   }
 
   public async createOffer(remoteId: string, signallingSocket: WebSocket) {
+    this.signallingSocket = signallingSocket;
     this.onEvent(remoteId, `${this.connectionLabel()} createOffer called state=${this.peerConnection.connectionState} signaling=${this.peerConnection.signalingState} channel=${this.dataChannel?.label ?? '<none>'}:${this.dataChannel?.id ?? '<none>'}`);
     this.onEvent(remoteId, `${this.connectionLabel()} offer/reconnect inspection replacing=${this.needsReplacement()} negotiating=${this.isNegotiating()} ice=${this.peerConnection.iceConnectionState}`);
     this.remoteId = remoteId;
@@ -657,37 +654,41 @@ export class PeerConnectionManager {
       this.attachDataChannel(channel);
 
       const offer = await this.peerConnection.createOffer();
-      await this.peerConnection.setLocalDescription(offer);
-      this.startOfferRecoveryTimer(remoteId);
-      this.onEvent(remoteId, `Sending offer to ${remoteId}`);
-
-      this.sendSignal(signallingSocket, {
-        type: 'offer',
-        from: this.localId,
-        to: remoteId,
-        payload: { ...offer, negotiationId: this.activeNegotiationId }
-      });
+      this.localDescriptionSignalPending = true;
+      try {
+        await this.peerConnection.setLocalDescription(offer);
+        this.startOfferRecoveryTimer(remoteId);
+        this.onEvent(remoteId, `Sending offer to ${remoteId}`);
+        await this.sendSignal(signallingSocket, {
+          type: 'offer',
+          from: this.localId,
+          to: remoteId,
+          payload: { ...offer, negotiationId: this.activeNegotiationId }
+        });
+        await this.flushPendingLocalIceSignals(signallingSocket);
+      } finally {
+        this.localDescriptionSignalPending = false;
+        this.pendingLocalIceSignals = [];
+      }
     } finally {
       this.makingOffer = false;
     }
   }
 
   private async addIceCandidate(candidate: RTCIceCandidateInit | null, negotiationId: string) {
-    const details = parseCandidate(candidate?.candidate ?? '');
     const peerId = this.remoteId ?? '<unknown>';
-    const candidateSummary = describeCandidate(candidate?.candidate ?? '', candidate ?? undefined);
-    this.onEvent(peerId, `${this.connectionLabel()} Remote ICE candidate received connectionId=${this.localConnectionId} negotiationId=${negotiationId} activeNegotiationId=${this.activeNegotiationId ?? '<none>'} candidate=${candidateSummary} remoteDescriptionPresent=${Boolean(this.peerConnection.remoteDescription)} iceGathering=${this.peerConnection.iceGatheringState} iceConnection=${this.peerConnection.iceConnectionState} connection=${this.peerConnection.connectionState} signaling=${this.peerConnection.signalingState}`);
+    this.onEvent(peerId, `${this.connectionLabel()} Remote ICE candidate received connectionId=${this.localConnectionId} negotiationId=${negotiationId} activeNegotiationId=${this.activeNegotiationId ?? '<none>'} remoteDescriptionPresent=${Boolean(this.peerConnection.remoteDescription)} iceGathering=${this.peerConnection.iceGatheringState} iceConnection=${this.peerConnection.iceConnectionState} connection=${this.peerConnection.connectionState} signaling=${this.peerConnection.signalingState}`);
     if (this.peerConnection.remoteDescription) {
       try {
         await this.peerConnection.addIceCandidate(candidate);
-        this.onEvent(peerId, `${this.connectionLabel()} ICE addIceCandidate succeeded connectionId=${this.localConnectionId} negotiationId=${negotiationId} activeNegotiationId=${this.activeNegotiationId ?? '<none>'} candidate=${candidateSummary} queued=false`);
+        this.onEvent(peerId, `${this.connectionLabel()} ICE addIceCandidate succeeded connectionId=${this.localConnectionId} negotiationId=${negotiationId} activeNegotiationId=${this.activeNegotiationId ?? '<none>'} queued=false`);
       } catch (error) {
-        this.onEvent(peerId, `${this.connectionLabel()} ICE addIceCandidate failed connectionId=${this.localConnectionId} negotiationId=${negotiationId} activeNegotiationId=${this.activeNegotiationId ?? '<none>'} candidate=${candidateSummary} queued=false error=${formatError(error)}`);
+        this.onEvent(peerId, `${this.connectionLabel()} ICE addIceCandidate failed connectionId=${this.localConnectionId} negotiationId=${negotiationId} activeNegotiationId=${this.activeNegotiationId ?? '<none>'} queued=false error=${formatError(error)}`);
         throw error;
       }
     } else {
       this.pendingIceCandidates.push({ negotiationId, candidate });
-      this.onEvent(peerId, `${this.connectionLabel()} ICE addIceCandidate queued connectionId=${this.localConnectionId} negotiationId=${negotiationId} activeNegotiationId=${this.activeNegotiationId ?? '<none>'} candidate=${candidateSummary} queued=true reason=remote-description-pending pendingCount=${this.pendingIceCandidates.length}`);
+      this.onEvent(peerId, `${this.connectionLabel()} ICE addIceCandidate queued connectionId=${this.localConnectionId} negotiationId=${negotiationId} activeNegotiationId=${this.activeNegotiationId ?? '<none>'} queued=true reason=remote-description-pending pendingCount=${this.pendingIceCandidates.length}`);
     }
   }
 
@@ -697,20 +698,19 @@ export class PeerConnectionManager {
     this.pendingIceCandidates = [];
     for (const entry of pending) {
       const candidate = entry.candidate;
-      const details = parseCandidate(candidate?.candidate ?? '');
       const peerId = this.remoteId ?? '<unknown>';
-      const candidateSummary = describeCandidate(candidate?.candidate ?? '', candidate ?? undefined);
       try {
         await this.peerConnection.addIceCandidate(candidate);
-        this.onEvent(peerId, `${this.connectionLabel()} ICE addIceCandidate succeeded connectionId=${this.localConnectionId} negotiationId=${entry.negotiationId} activeNegotiationId=${this.activeNegotiationId ?? '<none>'} candidate=${candidateSummary} queued=true`);
+        this.onEvent(peerId, `${this.connectionLabel()} ICE addIceCandidate succeeded connectionId=${this.localConnectionId} negotiationId=${entry.negotiationId} activeNegotiationId=${this.activeNegotiationId ?? '<none>'} queued=true`);
       } catch (error) {
-        this.onEvent(peerId, `${this.connectionLabel()} ICE addIceCandidate failed connectionId=${this.localConnectionId} negotiationId=${entry.negotiationId} activeNegotiationId=${this.activeNegotiationId ?? '<none>'} candidate=${candidateSummary} queued=true error=${formatError(error)}`);
+        this.onEvent(peerId, `${this.connectionLabel()} ICE addIceCandidate failed connectionId=${this.localConnectionId} negotiationId=${entry.negotiationId} activeNegotiationId=${this.activeNegotiationId ?? '<none>'} queued=true error=${formatError(error)}`);
         throw error;
       }
     }
   }
 
   public handleSignal(message: PeerSignalMessage, signallingSocket: WebSocket) {
+    this.signallingSocket = signallingSocket;
     const queued = this.signalProcessing.then(() => this.processSignal(message, signallingSocket));
     this.signalProcessing = queued.catch(() => undefined);
     return queued;
@@ -772,14 +772,21 @@ export class PeerConnectionManager {
       await this.flushPendingIceCandidates();
 
       const answer = await this.peerConnection.createAnswer();
-      await this.peerConnection.setLocalDescription(answer);
-      this.onEvent(message.from, `Sending answer to ${message.from} connectionId=${this.localConnectionId} negotiationId=${this.activeNegotiationId ?? '<none>'}`);
-      this.sendSignal(signallingSocket, {
-        type: 'answer',
-        from: this.localId,
-        to: message.from,
-        payload: { ...answer, negotiationId: this.activeNegotiationId }
-      });
+      this.localDescriptionSignalPending = true;
+      try {
+        await this.peerConnection.setLocalDescription(answer);
+        this.onEvent(message.from, `Sending answer to ${message.from} connectionId=${this.localConnectionId} negotiationId=${this.activeNegotiationId ?? '<none>'}`);
+        await this.sendSignal(signallingSocket, {
+          type: 'answer',
+          from: this.localId,
+          to: message.from,
+          payload: { ...answer, negotiationId: this.activeNegotiationId }
+        });
+        await this.flushPendingLocalIceSignals(signallingSocket);
+      } finally {
+        this.localDescriptionSignalPending = false;
+        this.pendingLocalIceSignals = [];
+      }
     } else if (message.type === 'answer') {
       if (receivedNegotiationId !== this.activeNegotiationId) {
         this.onEvent(message.from, `${this.connectionLabel()} signalling ignored stale answer negotiationId=${receivedNegotiationId} active=${this.activeNegotiationId ?? '<none>'}`);
@@ -799,18 +806,43 @@ export class PeerConnectionManager {
       }
     } else if (message.type === 'ice-candidate') {
       if (receivedNegotiationId !== this.activeNegotiationId) {
-        this.onEvent(message.from, `${this.connectionLabel()} signalling ignored stale ICE negotiationId=${receivedNegotiationId} active=${this.activeNegotiationId ?? '<none>'} candidate=${describeCandidate(message.payload?.candidate === null ? '' : String((message.payload as { candidate?: RTCIceCandidateInit | null })?.candidate?.candidate ?? ''))}`);
+        this.onEvent(message.from, `${this.connectionLabel()} signalling ignored stale ICE negotiationId=${receivedNegotiationId} active=${this.activeNegotiationId ?? '<none>'}`);
         return;
       }
       const candidate = message.payload?.candidate === null ? null : message.payload?.candidate as RTCIceCandidateInit;
-      const candidateSummary = describeCandidate(candidate?.candidate ?? '', candidate ?? undefined);
-      this.onEvent(message.from, `${this.connectionLabel()} Received ICE candidate from ${message.from} connectionId=${this.localConnectionId} negotiationId=${receivedNegotiationId} activeNegotiationId=${this.activeNegotiationId ?? '<none>'} candidate=${candidateSummary} remoteDescriptionPresent=${Boolean(this.peerConnection.remoteDescription)} signaling=${this.peerConnection.signalingState}`);
+      this.onEvent(message.from, `${this.connectionLabel()} Received ICE candidate from ${message.from} connectionId=${this.localConnectionId} negotiationId=${receivedNegotiationId} activeNegotiationId=${this.activeNegotiationId ?? '<none>'} remoteDescriptionPresent=${Boolean(this.peerConnection.remoteDescription)} signaling=${this.peerConnection.signalingState}`);
       await this.addIceCandidate(candidate, receivedNegotiationId);
     }
   }
 
-  private sendSignal(socket: WebSocket, message: SignalMessage) {
-    socket.send(JSON.stringify(message));
+  private sendSignal(socket: WebSocket, message: PeerSignalMessage): Promise<void> {
+    return Promise.resolve().then(() => this.onSignal(message, socket));
+  }
+
+  private queueLocalIceSignal(message: PeerSignalMessage) {
+    if (this.destroyed) return;
+    if (this.localDescriptionSignalPending) {
+      this.pendingLocalIceSignals.push(message);
+      return;
+    }
+    const socket = this.signallingSocket;
+    if (!socket) {
+      this.handleLocalIceSignalFailure(new Error('Signalling socket is unavailable'));
+      return;
+    }
+    void this.sendSignal(socket, message).catch((error: unknown) => this.handleLocalIceSignalFailure(error));
+  }
+
+  private async flushPendingLocalIceSignals(socket: WebSocket) {
+    const pending = this.pendingLocalIceSignals.splice(0);
+    for (const message of pending) await this.sendSignal(socket, message);
+  }
+
+  private handleLocalIceSignalFailure(error: unknown) {
+    const peerId = this.remoteId;
+    if (!peerId) return;
+    this.onEvent(peerId, `${this.connectionLabel()} failed to send ICE signalling message: ${formatError(error)}`);
+    this.onClose(peerId);
   }
 
   public closeConnection() {
@@ -831,6 +863,8 @@ export class PeerConnectionManager {
     this.stopPingLoop();
     this.clearOfferRecoveryTimer();
     this.pendingIceCandidates = [];
+    this.pendingLocalIceSignals = [];
+    this.localDescriptionSignalPending = false;
     this.activeNegotiationId = null;
     this.remoteCapabilities.clear();
   }
@@ -892,17 +926,6 @@ type CandidatePairStats = {
   errorCode?: number;
 };
 
-type CandidateStats = {
-  foundation?: string;
-  candidateType?: string;
-  protocol?: string;
-  address?: string;
-  ip?: string;
-  port?: number;
-  relatedAddress?: string;
-  relatedPort?: number;
-};
-
 function getCandidateType(candidate: string) {
   return parseCandidate(candidate).type;
 }
@@ -910,38 +933,9 @@ function getCandidateType(candidate: string) {
 function parseCandidate(candidate: string) {
   const parts = candidate.trim().split(/\s+/);
   const typeIndex = parts.indexOf('typ');
-  const address = parts[4] ?? '<unknown>';
-  const port = parts[5] ?? '<unknown>';
   return {
-    type: typeIndex >= 0 ? parts[typeIndex + 1] ?? 'unknown' : 'unknown',
-    protocol: parts[2]?.toLowerCase() ?? 'unknown',
-    address,
-    port
+    type: typeIndex >= 0 ? parts[typeIndex + 1] ?? 'unknown' : 'unknown'
   };
-}
-
-function formatCandidate(candidate: CandidateStats | undefined) {
-  const address = candidate?.address ?? candidate?.ip ?? '<unknown>';
-  const port = candidate?.port === undefined ? '<unknown>' : String(candidate.port);
-  const related = candidate?.relatedAddress === undefined && candidate?.relatedPort === undefined
-    ? ''
-    : ` related=${candidate.relatedAddress ?? '<unknown>'}:${candidate.relatedPort ?? '<unknown>'}`;
-  return `${candidate?.candidateType ?? 'unknown'}:${candidate?.protocol ?? 'unknown'}@${address}:${port} foundation=${candidate?.foundation ?? 'unknown'}${related}`;
-}
-
-function describeCandidate(candidateLine: string, candidate?: RTCIceCandidateInit | CandidateStats) {
-  if (!candidateLine) {
-    return 'candidate=<end-of-candidates>';
-  }
-  const parsed = parseCandidate(candidateLine);
-  if (typeof candidate === 'object' && 'candidate' in candidate && typeof candidate.candidate === 'string') {
-    return `candidate=${candidate.candidate} type=${parsed.type} protocol=${parsed.protocol} address=${parsed.address} port=${parsed.port}`;
-  }
-  if (typeof candidate === 'object' && 'address' in candidate && 'port' in candidate) {
-    const stats = candidate as CandidateStats & { candidate?: string };
-    return `candidate=${stats.candidate ?? '<unknown>'} type=${stats.candidateType ?? parsed.type} protocol=${stats.protocol ?? parsed.protocol} address=${stats.address ?? parsed.address} port=${stats.port ?? parsed.port}`;
-  }
-  return `candidate=${candidateLine} type=${parsed.type} protocol=${parsed.protocol} address=${parsed.address} port=${parsed.port}`;
 }
 
 function describeSctp(pc: RTCPeerConnection) {

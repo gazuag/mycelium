@@ -192,6 +192,7 @@ describe('syncInbox', () => {
   it('does not report overlap-refetched objects as newly stored', async () => {
     const object = await createInboxObject({ id: 'overlap', createdAt: '2026-10-04T11:00:00.000Z' });
     const put = vi.fn(async () => false);
+    const onStoredObject = vi.fn();
     const fetchPage = vi.fn(async () => [object]);
 
     const result = await syncInbox({
@@ -199,11 +200,13 @@ describe('syncInbox', () => {
       cursor: '2026-10-04T11:30:00.000Z',
       store: createStore(put),
       fetchPage,
+      onStoredObject,
       now: () => NOW
     });
 
     expect(put).toHaveBeenCalledWith(object);
     expect(result.stored).toEqual([]);
+    expect(onStoredObject).not.toHaveBeenCalled();
     expect(result.cursor).toBe(NOW.toISOString());
   });
 
@@ -299,32 +302,38 @@ describe('syncInbox', () => {
   it('skips objects addressed to another recipient', async () => {
     const object = await createInboxObject({ id: 'wrong-recipient', recipient: 'someone-else' });
     const put = vi.fn(async () => true);
+    const onStoredObject = vi.fn();
 
     const result = await syncInbox({
       myPublicKey: MY_PUBLIC_KEY,
       cursor: null,
       store: createStore(put),
       fetchPage: async () => [object],
+      onStoredObject,
       now: () => NOW
     });
 
     expect(put).not.toHaveBeenCalled();
+    expect(onStoredObject).not.toHaveBeenCalled();
     expect(result.cursor).toBe(NOW.toISOString());
   });
 
   it('skips expired objects', async () => {
     const object = await createInboxObject({ id: 'expired', expiresAt: '2026-10-04T11:59:59.999Z' });
     const put = vi.fn(async () => true);
+    const onStoredObject = vi.fn();
 
     const result = await syncInbox({
       myPublicKey: MY_PUBLIC_KEY,
       cursor: null,
       store: createStore(put),
       fetchPage: async () => [object],
+      onStoredObject,
       now: () => NOW
     });
 
     expect(put).not.toHaveBeenCalled();
+    expect(onStoredObject).not.toHaveBeenCalled();
     expect(result.cursor).toBe(NOW.toISOString());
   });
 
@@ -362,6 +371,7 @@ describe('syncInbox', () => {
     const object = await createInboxObject({ id: 'put-failure', createdAt: '2026-10-04T11:00:00.000Z' });
     const error = new Error('store write failed');
     const put = vi.fn(async () => { throw error; });
+    const onStoredObject = vi.fn();
     let persistedCursor = cursor;
 
     await expect(syncInbox({
@@ -369,10 +379,12 @@ describe('syncInbox', () => {
       cursor,
       store: createStore(put),
       fetchPage: async () => [object],
+      onStoredObject,
       now: () => NOW
     }).then((result) => { persistedCursor = result.cursor ?? cursor; })).rejects.toBe(error);
 
     expect(persistedCursor).toBe(cursor);
+    expect(onStoredObject).not.toHaveBeenCalled();
   });
 
   it('advances the cursor after a complete empty search', async () => {

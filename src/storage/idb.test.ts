@@ -13,6 +13,60 @@ const PRESERVED_STORES = [
   'inbox_cursors'
 ];
 const REMOVED_STORES = ['message_queue', 'direct_chat_messages'];
+const LEGACY_OBSERVATION_TIME = '2026-10-04T10:00:00.000Z';
+
+function legacyConnectionObservation(id: string, successCount?: unknown) {
+  const peerId = `peer-${id}`;
+  return {
+    id,
+    peer_id: peerId,
+    ...(successCount === undefined ? {} : { success_count: successCount }),
+    most_recent_success: LEGACY_OBSERVATION_TIME,
+    recent_failures: [{
+      id: `failure-${id}`,
+      occurred_at: LEGACY_OBSERVATION_TIME,
+      identity: { kind: 'session' as const, peerId }
+    }],
+    most_recent_failure: LEGACY_OBSERVATION_TIME,
+    most_recent_disconnect: LEGACY_OBSERVATION_TIME,
+    sessions: [{
+      id: `session-${id}`,
+      opened_at: LEGACY_OBSERVATION_TIME,
+      closed_at: LEGACY_OBSERVATION_TIME,
+      duration_ms: 1_000,
+      identity: { kind: 'session' as const, peerId }
+    }],
+    updated_at: LEGACY_OBSERVATION_TIME,
+    expires_at: '2027-01-01T00:00:00.000Z'
+  };
+}
+
+const preservedFindObservation = {
+  id: 'preserved-find_forwarding_observations',
+  request_id: 'preserved-request',
+  incoming_peer_id: 'preserved-incoming-peer',
+  incoming_peer_identity_kind: 'session',
+  child_peer_id: 'preserved-child-peer',
+  child_peer_identity_kind: 'session',
+  status: 'responded',
+  observed_at: LEGACY_OBSERVATION_TIME,
+  updated_at: LEGACY_OBSERVATION_TIME,
+  expires_at: '2027-01-01T00:00:00.000Z'
+};
+
+const preservedObjectSupplyObservation = {
+  id: 'preserved-object_supply_observations',
+  supplier_peer_id: 'preserved-supplier',
+  supplier_identity_kind: 'session',
+  object_id: 'preserved-object',
+  object_author: 'preserved-author',
+  object_author_verified: true,
+  validated: true,
+  first_observed_at: LEGACY_OBSERVATION_TIME,
+  last_observed_at: LEGACY_OBSERVATION_TIME,
+  updated_at: LEGACY_OBSERVATION_TIME,
+  expires_at: '2027-01-01T00:00:00.000Z'
+};
 
 beforeAll(async () => {
   await deleteDatabase();
@@ -27,7 +81,7 @@ function deleteDatabase(): Promise<void> {
   });
 }
 
-function seedDatabase(version: 5 | 6 | 7 | 8 | 9 | 10 | 11): Promise<void> {
+function seedDatabase(version: 5 | 6 | 7 | 8 | 9 | 10 | 11 | 12): Promise<void> {
   return new Promise((resolve, reject) => {
     const request = indexedDB.open(DATABASE_NAME, version);
     request.onupgradeneeded = () => {
@@ -95,12 +149,23 @@ function seedDatabase(version: 5 | 6 | 7 | 8 | 9 | 10 | 11): Promise<void> {
       tx.objectStore('message_queue').put({ id: 'old-queue', text: 'legacy plaintext' });
       tx.objectStore('direct_chat_messages').put({ id: 'old-chat', text: 'legacy plaintext' });
       if (version >= 9) {
-        for (const storeName of [
-          'peer_connection_observations',
-          'find_forwarding_observations',
-          'object_supply_observations'
-        ]) {
-          tx.objectStore(storeName).put({ id: `preserved-${storeName}`, expires_at: '2027-01-01T00:00:00.000Z' });
+        tx.objectStore('peer_connection_observations').put(legacyConnectionObservation(
+          'preserved-peer_connection_observations',
+          version === 12 ? 500 : 7
+        ));
+        tx.objectStore('find_forwarding_observations').put(preservedFindObservation);
+        tx.objectStore('object_supply_observations').put(preservedObjectSupplyObservation);
+        if (version === 12) {
+          for (const [id, successCount] of [
+            ['legacy-missing-count', undefined],
+            ['legacy-negative-count', -4],
+            ['legacy-fractional-count', 1.5],
+            ['legacy-large-safe-count', 1_000_000],
+            ['legacy-unsafe-count', Number.MAX_SAFE_INTEGER + 1]
+          ] as const) {
+            tx.objectStore('peer_connection_observations')
+              .put(legacyConnectionObservation(id, successCount));
+          }
         }
       }
       if (version >= 10) {
@@ -131,12 +196,12 @@ function readRecord<T>(db: IDBDatabase, storeName: string, key: IDBValidKey): Pr
   });
 }
 
-async function expectUpgradedDatabase(version: 5 | 6 | 7 | 8 | 9 | 10): Promise<void> {
+async function expectUpgradedDatabase(version: 5 | 6 | 7 | 8 | 9 | 10 | 11 | 12): Promise<void> {
   await deleteDatabase();
   await seedDatabase(version);
   const db = await openDatabase();
 
-  expect(db.version).toBe(12);
+  expect(db.version).toBe(13);
   expect(db.objectStoreNames.contains('feed_cursors')).toBe(true);
   expect(db.objectStoreNames.contains('peer_connection_observations')).toBe(true);
   expect(db.objectStoreNames.contains('find_forwarding_observations')).toBe(true);
@@ -165,9 +230,43 @@ async function expectUpgradedDatabase(version: 5 | 6 | 7 | 8 | 9 | 10): Promise<
     cursor: '2026-10-04T10:00:00.000Z'
   });
   if (version >= 9) {
-    await expect(readRecord(db, 'peer_connection_observations', 'preserved-peer_connection_observations')).resolves.toBeDefined();
-    await expect(readRecord(db, 'find_forwarding_observations', 'preserved-find_forwarding_observations')).resolves.toBeDefined();
-    await expect(readRecord(db, 'object_supply_observations', 'preserved-object_supply_observations')).resolves.toBeDefined();
+    const connectionObservation = legacyConnectionObservation(
+      'preserved-peer_connection_observations',
+      version === 12 ? 500 : 7
+    );
+    await expect(readRecord(
+      db,
+      'peer_connection_observations',
+      'preserved-peer_connection_observations'
+    )).resolves.toEqual({
+      ...connectionObservation,
+      success_count: version === 12 ? 20 : 7
+    });
+    await expect(readRecord(
+      db,
+      'find_forwarding_observations',
+      preservedFindObservation.id
+    )).resolves.toEqual(preservedFindObservation);
+    await expect(readRecord(
+      db,
+      'object_supply_observations',
+      preservedObjectSupplyObservation.id
+    )).resolves.toEqual(preservedObjectSupplyObservation);
+    if (version === 12) {
+      const migrationCases = [
+        ['legacy-missing-count', undefined, 0],
+        ['legacy-negative-count', -4, 0],
+        ['legacy-fractional-count', 1.5, 0],
+        ['legacy-large-safe-count', 1_000_000, 20],
+        ['legacy-unsafe-count', Number.MAX_SAFE_INTEGER + 1, 0]
+      ] as const;
+      for (const [id, legacyCount, migratedCount] of migrationCases) {
+        await expect(readRecord(db, 'peer_connection_observations', id)).resolves.toEqual({
+          ...legacyConnectionObservation(id, legacyCount),
+          success_count: migratedCount
+        });
+      }
+    }
   }
   if (version >= 11) {
     await expect(readRecord(db, PEER_METADATA_STATE_STORE, 'preserved-metadata-key')).resolves.toMatchObject({
@@ -180,6 +279,14 @@ async function expectUpgradedDatabase(version: 5 | 6 | 7 | 8 | 9 | 10): Promise<
 describe('inbox cursor IndexedDB persistence', () => {
   it('upgrades version 5, removes plaintext chat stores, and preserves application data', async () => {
     await expectUpgradedDatabase(5);
+  });
+
+  it('upgrades the current prior version and preserves unrelated application data', async () => {
+    await expectUpgradedDatabase(11);
+  });
+
+  it('clamps older connection summaries when upgrading the current database version', async () => {
+    await expectUpgradedDatabase(12);
   });
 
   describe('feed cursor IndexedDB persistence', () => {
@@ -243,7 +350,7 @@ describe('inbox cursor IndexedDB persistence', () => {
     await seedDatabase(11);
     const db = await openDatabase();
 
-    expect(db.version).toBe(12);
+    expect(db.version).toBe(13);
     expect(db.objectStoreNames.contains('peer_candidates')).toBe(false);
     await expect(readRecord(db, 'identity', 'local')).resolves.toMatchObject({
       publicKey: 'preserved-key',
@@ -262,11 +369,10 @@ describe('inbox cursor IndexedDB persistence', () => {
     db.close();
   });
 
-  it('creates a fresh version 12 database with metadata and observation stores but no candidate store', async () => {
+  it('creates a fresh version 13 database with metadata and observation stores but no candidate store', async () => {
     await deleteDatabase();
     const db = await openDatabase();
-
-    expect(db.version).toBe(12);
+    expect(db.version).toBe(13);
     expect(db.objectStoreNames.contains('inbox_cursors')).toBe(true);
     expect(db.objectStoreNames.contains('feed_cursors')).toBe(true);
     expect(db.objectStoreNames.contains('peer_connection_observations')).toBe(true);
@@ -333,7 +439,7 @@ describe('inbox cursor IndexedDB persistence', () => {
 
   it('persists lastReadAt through saveContact and loadContacts without a version bump', async () => {
     const db = await openDatabase();
-    expect(db.version).toBe(12);
+    expect(db.version).toBe(13);
     db.close();
 
     await saveContact({
@@ -1047,7 +1153,7 @@ describe('inbox cursor IndexedDB persistence', () => {
     expect(close).toHaveBeenCalledOnce();
     expect(() => first.transaction('contacts', 'readonly')).toThrow();
     const reopened = await openDatabase();
-    expect(reopened.version).toBe(12);
+    expect(reopened.version).toBe(13);
     reopened.close();
   });
 
@@ -1068,7 +1174,7 @@ describe('inbox cursor IndexedDB persistence', () => {
     staleConnection.close();
     const upgraded = await upgrade;
 
-    expect(upgraded.version).toBe(12);
+    expect(upgraded.version).toBe(13);
     expect(upgraded.objectStoreNames.contains('inbox_cursors')).toBe(true);
     upgraded.close();
     warning.mockRestore();

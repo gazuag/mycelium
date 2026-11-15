@@ -115,6 +115,8 @@ function createManager(options: {
   onRequestPosts?: (peerId: string, since?: string | null, limit?: number, after?: FeedCursor | null, requestId?: string) => void;
   onMetadata?: (peerId: string, metadata: PeerMetadata, packet?: MyceliumPacket) => void;
   onEvent?: (peerId: string, event: string) => void;
+  onSignal?: (message: PeerSignalMessage, socket?: WebSocket) => void | Promise<void>;
+  onClose?: (peerId: string) => void;
   packetSigner?: PacketSigner;
   onIdentityProfileRequest?: (peerId: string, requestId: string) => void;
   onIdentityProfileResponse?: (peerId: string, requestId: string, object: unknown) => void;
@@ -124,13 +126,15 @@ function createManager(options: {
   return new PeerConnectionManager(
     options.localId ?? 'peer-a',
     noop,
-    noop,
+    options.onSignal ?? ((message, socket) => {
+      socket?.send(JSON.stringify(message));
+    }),
     options.onObject ?? noop,
     options.onMetadata ?? noop,
     options.onRequestPosts ?? noop,
     options.onObjectsBatch ?? noop,
     noop,
-    noop,
+    options.onClose ?? noop,
     options.onEvent ?? noop,
     noop,
     options.packetSigner,
@@ -547,7 +551,72 @@ describe('PeerConnectionManager lifecycle', () => {
     expect(FakePeerConnection.instances[0].configuration.iceServers).toEqual(meteredServers);
   });
 
-  it('logs all checked ICE pairs on failure and the selected pair when connected', async () => {
+  it('sends an offer before ICE candidates raised during local description setup', async () => {
+    const manager = createManager();
+    const connection = FakePeerConnection.instances[0];
+    const socket = fakeSocket() as WebSocket & { send: ReturnType<typeof vi.fn> };
+    const setLocalDescription = connection.setLocalDescription.bind(connection);
+    vi.spyOn(connection, 'setLocalDescription').mockImplementation(async (description) => {
+      if (description.type === 'offer') {
+        connection.onicecandidate?.({
+          candidate: {
+            candidate: 'candidate:1 1 udp 1 192.0.2.1 5000 typ host',
+            toJSON: () => ({ candidate: 'candidate:1 1 udp 1 192.0.2.1 5000 typ host' })
+          }
+        } as unknown as RTCPeerConnectionIceEvent);
+      }
+      await setLocalDescription(description);
+    });
+
+    await manager.createOffer('peer-b', socket);
+
+    const sentMessages = socket.send.mock.calls.map(([raw]) => JSON.parse(raw as string));
+    expect(sentMessages.map((message) => message.type)).toEqual(['offer', 'ice-candidate']);
+    expect(JSON.stringify(sentMessages[0])).not.toContain('192.0.2.1');
+    expect(JSON.stringify(sentMessages[1])).toContain('192.0.2.1');
+  });
+
+  it('closes the negotiation when an ICE signal send fails', async () => {
+    const closedPeers: string[] = [];
+    const manager = createManager({
+      onSignal: async (message) => {
+        if (message.type === 'ice-candidate') throw new Error('simulated send failure');
+      },
+      onClose: (peerId) => closedPeers.push(peerId)
+    });
+    const connection = FakePeerConnection.instances[0];
+    await manager.createOffer('peer-b', fakeSocket());
+
+    connection.onicecandidate?.({
+      candidate: {
+        candidate: 'candidate:1 1 udp 1 192.0.2.1 5000 typ host',
+        toJSON: () => ({ candidate: 'candidate:1 1 udp 1 192.0.2.1 5000 typ host' })
+      }
+    } as unknown as RTCPeerConnectionIceEvent);
+    await vi.waitFor(() => expect(closedPeers).toEqual(['peer-b']));
+  });
+
+  it('handles synchronous signalling callback failures as rejected sends', async () => {
+    const closedPeers: string[] = [];
+    const manager = createManager({
+      onSignal: (message) => {
+        if (message.type === 'ice-candidate') throw new Error('simulated synchronous send failure');
+      },
+      onClose: (peerId) => closedPeers.push(peerId)
+    });
+    const connection = FakePeerConnection.instances[0];
+    await manager.createOffer('peer-b', fakeSocket());
+
+    connection.onicecandidate?.({
+      candidate: {
+        candidate: 'candidate:1 1 udp 1 192.0.2.1 5000 typ host',
+        toJSON: () => ({ candidate: 'candidate:1 1 udp 1 192.0.2.1 5000 typ host' })
+      }
+    } as unknown as RTCPeerConnectionIceEvent);
+    await vi.waitFor(() => expect(closedPeers).toEqual(['peer-b']));
+  });
+
+  it('logs ICE pair state without exposing candidate addresses', async () => {
     const events: string[] = [];
     const manager = createManager({ onEvent: (peerId, event) => events.push(`${peerId} ${event}`) });
     const connection = FakePeerConnection.instances[0];
@@ -562,14 +631,16 @@ describe('PeerConnectionManager lifecycle', () => {
     connection.oniceconnectionstatechange?.();
     await Promise.resolve();
     expect(events.some((event) => event.includes('ICE stats snapshot state=checking candidatePairs=2'))).toBe(true);
-    expect(events.some((event) => event.includes('ICE stats state=checking') && event.includes('id=pair-1') && event.includes('localCandidateId=local-1') && event.includes('remoteCandidateId=remote-1') && event.includes('priority=100'))).toBe(true);
+    expect(events.some((event) => event.includes('ICE stats state=checking') && event.includes('id=pair-1') && event.includes('priority=100'))).toBe(true);
     expect(events.some((event) => event.includes('ICE stats state=checking') && event.includes('id=pair-2') && event.includes('state=failed'))).toBe(true);
 
     connection.iceConnectionState = 'connected';
     connection.oniceconnectionstatechange?.();
     await Promise.resolve();
     expect(events.some((event) => event.includes('ICE stats snapshot state=connected candidatePairs=2'))).toBe(true);
-    expect(events.some((event) => event.includes('ICE stats state=connected selected candidate pair id=pair-1') && event.includes('192.0.2.1:5000') && event.includes('198.51.100.1:6000') && event.includes('foundation=local-foundation') && event.includes('rtt=0.025s'))).toBe(true);
+    expect(events.some((event) => event.includes('ICE stats state=connected selected candidate pair id=pair-1') && event.includes('rtt=0.025s'))).toBe(true);
+    expect(events.join('\n')).not.toContain('192.0.2.1');
+    expect(events.join('\n')).not.toContain('198.51.100.1');
 
     connection.iceConnectionState = 'disconnected';
     connection.oniceconnectionstatechange?.();
@@ -593,12 +664,13 @@ describe('PeerConnectionManager lifecycle', () => {
     await manager.createOffer('peer-b', socket);
     const localConnectionId = manager.getConnectionId();
     await manager.handleSignal({ type: 'ice-candidate', from: 'peer-b', to: 'peer-a', payload: { negotiationId: manager.getActiveNegotiationId(), candidate } }, socket);
-    expect(events.some((event) => event.includes('ICE addIceCandidate queued') && event.includes('type=host') && event.includes('address=192.168.1.20') && event.includes('port=54321') && event.includes('queued=true'))).toBe(true);
+    expect(events.some((event) => event.includes('ICE addIceCandidate queued') && event.includes('queued=true'))).toBe(true);
 
     const connection = FakePeerConnection.instances[0];
     connection.remoteDescription = { type: 'answer', sdp: 'answer' };
     await manager.handleSignal({ type: 'ice-candidate', from: 'peer-b', to: 'peer-a', payload: { negotiationId: manager.getActiveNegotiationId(), candidate } }, socket);
-    expect(events.some((event) => event.includes('ICE addIceCandidate succeeded') && event.includes('type=host') && event.includes('queued=false'))).toBe(true);
+    expect(events.some((event) => event.includes('ICE addIceCandidate succeeded') && event.includes('queued=false'))).toBe(true);
+    expect(events.join('\n')).not.toContain('192.168.1.20');
   });
 
   it('ignores signalling messages from a stale connection generation', async () => {

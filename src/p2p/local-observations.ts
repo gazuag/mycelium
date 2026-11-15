@@ -1,6 +1,7 @@
 import {
   FIND_FORWARDING_OBSERVATION_STORE,
   OBJECT_SUPPLY_OBSERVATION_STORE,
+  MAX_CONNECTION_OBSERVATION_SESSIONS,
   openDatabase,
   PEER_CONNECTION_OBSERVATION_STORE
 } from '../storage/idb';
@@ -13,7 +14,7 @@ export const OBJECT_SUPPLY_DEDUPE_MS = 7 * 24 * 60 * 60 * 1000;
 export const MAX_CONNECTION_PEERS = 500;
 export const MAX_FIND_OBSERVATIONS = 2_000;
 export const MAX_OBJECT_SUPPLY_OBSERVATIONS = 5_000;
-const MAX_CONNECTION_SESSIONS_PER_PEER = 20;
+const MAX_CONNECTION_SESSIONS_PER_PEER = MAX_CONNECTION_OBSERVATION_SESSIONS;
 const MAX_RECENT_CONNECTION_FAILURES_PER_PEER = 10;
 
 export function newConnectionAttemptObservationId(): string {
@@ -182,7 +183,7 @@ export async function recordConnectionOpened(
       return {
         id: peerId,
         peer_id: peerId,
-        success_count: (previous?.success_count ?? 0) + 1,
+        success_count: Math.min(MAX_CONNECTION_SESSIONS_PER_PEER, (previous?.success_count ?? 0) + 1),
         most_recent_success: mostRecentSuccess,
         recent_failures: previous?.recent_failures ?? [],
         most_recent_failure: previous?.most_recent_failure,
@@ -294,18 +295,9 @@ export async function recordFindForwarding(
   await updateRecord<FindForwardingObservation>(
     FIND_FORWARDING_OBSERVATION_STORE,
     id,
-    (previous) => previous
-      ? {
-          ...previous,
-          status: previous.status === 'responded'
-            ? 'responded'
-            : status === 'pending' && previous.status !== 'pending'
-              ? previous.status
-              : status,
-          updated_at: timestamp,
-          expires_at: new Date(now + FIND_OBSERVATION_RETENTION_MS).toISOString()
-        }
-      : {
+    (previous) => {
+      if (!previous) {
+        return {
           id,
           request_id: requestId,
           incoming_peer_id: incomingPeerId,
@@ -316,7 +308,25 @@ export async function recordFindForwarding(
           observed_at: timestamp,
           updated_at: timestamp,
           expires_at: new Date(now + FIND_OBSERVATION_RETENTION_MS).toISOString()
-        },
+        };
+      }
+
+      const updatedAt = laterTimestamp(previous.updated_at, timestamp);
+      const expiresAt = laterTimestamp(
+        previous.expires_at,
+        new Date(now + FIND_OBSERVATION_RETENTION_MS).toISOString()
+      );
+      return {
+        ...previous,
+        status: previous.status === 'responded'
+          ? 'responded'
+          : status === 'pending' && previous.status !== 'pending'
+            ? previous.status
+            : status,
+        updated_at: updatedAt,
+        expires_at: expiresAt
+      };
+    },
     now,
     MAX_FIND_OBSERVATIONS
   );

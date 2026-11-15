@@ -934,8 +934,109 @@ describe('distributed object foundation', () => {
       }
     };
 
-    await expect(findObject('peer-a', 'peer-b', object.object_id, transport, localStore)).resolves.toEqual(object);
+    const onStoredObject = vi.fn();
+    await expect(findObject(
+      'peer-a',
+      'peer-b',
+      object.object_id,
+      transport,
+      localStore,
+      2,
+      undefined,
+      onStoredObject
+    )).resolves.toEqual(object);
     expect(await localStore.get(object.object_id)).toEqual(object);
+    expect(onStoredObject).toHaveBeenCalledWith('peer-b', object);
+  });
+
+  it('does not attribute a FIND result that was already stored locally', async () => {
+    const object = await createFixtureObject({
+      object_type: 'find-duplicate-test',
+      author: '',
+      created_at: '2026-08-25T00:00:00.000Z',
+      payload: { value: 'duplicate' },
+      replication_policy: {}
+    });
+    const remoteStore = createMemoryStore();
+    const localStore = createMemoryStore();
+    await remoteStore.put(object);
+    await localStore.put(object);
+    const duplicateStore: ObjectStore = {
+      ...localStore,
+      put: async () => false
+    };
+    const handlers = new Set<(peerId: string, packet: ObjectPacket) => void>();
+    const transport = {
+      connectedPeers: () => ['peer-b'],
+      onPacket: (handler: (peerId: string, packet: ObjectPacket) => void) => {
+        handlers.add(handler);
+        return () => handlers.delete(handler);
+      },
+      send: async (_peerId: string, packet: ObjectPacket) => {
+        if (packet.type !== 'FIND') return;
+        await respondToFindPacket(packet, remoteStore, async (response) => {
+          handlers.forEach((handler) => handler('peer-b', response));
+        }, 'peer-b', new Map());
+      }
+    };
+    const onStoredObject = vi.fn();
+
+    await expect(findObject(
+      'peer-a',
+      'peer-b',
+      object.object_id,
+      transport,
+      duplicateStore,
+      2,
+      undefined,
+      onStoredObject
+    )).resolves.toEqual(object);
+    expect(await localStore.get(object.object_id)).toEqual(object);
+    expect(onStoredObject).not.toHaveBeenCalled();
+  });
+
+  it('does not attribute a FIND result when storage does not retain it', async () => {
+    const object = await createFixtureObject({
+      object_type: 'find-store-rejected-test',
+      author: '',
+      created_at: '2026-08-25T00:00:00.000Z',
+      payload: { value: 'rejected' },
+      replication_policy: {}
+    });
+    const remoteStore = createMemoryStore();
+    const backingStore = createMemoryStore();
+    await remoteStore.put(object);
+    const rejectingStore: ObjectStore = {
+      ...backingStore,
+      put: async () => false
+    };
+    const handlers = new Set<(peerId: string, packet: ObjectPacket) => void>();
+    const transport = {
+      connectedPeers: () => ['peer-b'],
+      onPacket: (handler: (peerId: string, packet: ObjectPacket) => void) => {
+        handlers.add(handler);
+        return () => handlers.delete(handler);
+      },
+      send: async (_peerId: string, packet: ObjectPacket) => {
+        if (packet.type !== 'FIND') return;
+        await respondToFindPacket(packet, remoteStore, async (response) => {
+          handlers.forEach((handler) => handler('peer-b', response));
+        }, 'peer-b', new Map());
+      }
+    };
+    const onStoredObject = vi.fn();
+
+    await expect(findObject(
+      'peer-a',
+      'peer-b',
+      object.object_id,
+      transport,
+      rejectingStore,
+      2,
+      undefined,
+      onStoredObject
+    )).resolves.toBeNull();
+    expect(onStoredObject).not.toHaveBeenCalled();
   });
 
   it('returns null when a connected peer does not have the requested object', async () => {

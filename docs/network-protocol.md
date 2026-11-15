@@ -63,28 +63,52 @@ signalling connections; it is not an authoritative P2P membership list.
 
 ### Offers, answers, and ICE
 
-The shared envelope is:
+Browser peers send only the encrypted wire envelope:
 
 ```json
 {
-  "type": "offer | answer | ice-candidate",
+  "type": "encrypted-signal",
   "from": "<sender fingerprint>",
   "to": "<recipient fingerprint>",
-  "payload": {}
+  "negotiationId": "<active negotiation ID>",
+  "signalType": "offer | answer | ice-candidate",
+  "envelope": {
+    "protocol": "mycelium-peer-signal-envelope-v1",
+    "version": 1,
+    "origin": "<sender fingerprint>",
+    "destination": "<recipient fingerprint>",
+    "negotiationId": "<active negotiation ID>",
+    "signalType": "offer | answer | ice-candidate",
+    "expiresAt": "<ISO timestamp>",
+    "messageId": "<unique 32-character lowercase hex ID>",
+    "nonce": "<base64 AES-GCM nonce>",
+    "ciphertext": "<base64 encrypted canonical payload>",
+    "signature": "<base64 signature>"
+  }
 }
 ```
 
-`from` must match the sender's active WebSocket registration. Both peer IDs
-must be valid fingerprints. The server validates and routes the envelope; it
-does not interpret SDP, nominate a winner, or assert that a P2P link is open.
-Signals for an offline recipient are queued for at most 60 seconds, with at
-most 32 queued messages per recipient.
+The browser encrypts SDP and ICE payloads end-to-end using the validated,
+signed identity objects and their bound ECDH keys. The signed canonical
+envelope authenticates the origin; AES-GCM associated data binds its routing
+metadata. The browser checks the expected identities, metadata, expiry and
+one session-wide bounded replay guard before passing plaintext to WebRTC.
+Outer routing metadata must match the corresponding envelope fields.
 
-| Signal | Required payload fields | Validation |
-| --- | --- | --- |
-| `offer` | `type: "offer"`, non-empty `sdp`, `negotiationId` | SDP is at most 100,000 characters; ID is non-empty after trimming and at most 128 characters |
-| `answer` | `type: "answer"`, non-empty `sdp`, `negotiationId` | Same limits as offers |
-| `ice-candidate` | `negotiationId`, `candidate` | Candidate is `null` for end-of-candidates, or an object with a string `candidate` (at most 2,048 characters), optional nullable string `sdpMid`, optional nullable non-negative safe-integer `sdpMLineIndex`, and optional nullable string `usernameFragment` |
+The server validates the bounded encrypted wire shape and that `from` matches
+the active WebSocket registration, then relays or queues it. It cannot verify
+the envelope signature or decrypt the payload. Envelopes are limited to
+140,000 bytes; plaintext payloads are limited to 100,000 bytes and expire
+within 60 seconds. Offline signals remain best-effort, queued for at most 60
+seconds with at most 32 messages per recipient.
+
+The Python bot remains on the original plaintext `offer` / `answer` /
+`ice-candidate` wire format for now. The server accepts that separate legacy
+shape for bot compatibility, but browser clients reject it and never fall back
+to plaintext. The server registration contains only a fingerprint, so it
+cannot authenticate a client implementation type; browser-to-Python
+negotiation is therefore unavailable until the bot adopts the encrypted
+envelope.
 
 Every offer creates a fresh negotiation ID. Answers and ICE candidates repeat
 the ID of the offer they belong to. A receiver must ignore an answer or ICE
@@ -123,9 +147,10 @@ configured peer target (default 16, hard maximum 64). These are local resource
 policies, not signalling-server limits.
 
 An outbound browser attempt must be admitted before constructing its
-`RTCPeerConnection`. Inbound offers reserve capacity before creating a
-manager. A reservation is released on open, failure, cancellation, timeout,
-or signalling disconnection. Deferred attempts must not allocate a manager.
+`RTCPeerConnection`. An inbound encrypted offer reserves capacity only after
+the browser has authenticated and decrypted it. A reservation is released on
+open, failure, cancellation, timeout, or signalling disconnection. Deferred
+attempts must not allocate a manager.
 The bot maintains at most one live link per peer and closes an unopened
 negotiation when its signalling WebSocket disconnects; an already-open P2P
 data channel survives a signalling interruption. Both implementations retain
@@ -210,13 +235,12 @@ older implementations safely ignore them and the relevant handler tests
 prove that behavior. Unknown packet types must not be interpreted as a
 different existing type.
 
-The shared fixture tests cover valid and invalid signal envelopes, fingerprint
-and negotiation-ID validation, simultaneous-offer election, packet shape,
-and canonical serialization. The Playwright interoperability test runs the
-real browser against the Python bot through the local Python signalling
-server and verifies glare resolution, authentication, and one open data
-channel. Python bot/server unit tests and the TypeScript suite provide the
-remaining per-implementation checks.
+The shared fixture tests cover legacy and encrypted signal wire validation,
+fingerprint and negotiation-ID validation, simultaneous-offer election,
+packet shape, and canonical serialization. The Playwright browser-to-browser
+test verifies encrypted WebSocket signaling and a direct WebRTC data channel.
+Python bot/server unit tests and the TypeScript suite provide the remaining
+per-implementation checks.
 
 ## Change checklist
 

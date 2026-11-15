@@ -205,8 +205,8 @@ negotiation election, MYP packet envelopes, and compatibility requirements,
 is documented in [`docs/network-protocol.md`](docs/network-protocol.md).
 
 - `register` messages announce your peer ID.
-- `offer` / `answer` SDP messages used for WebRTC setup.
-- `ice-candidate` messages used to establish the peer route.
+- `encrypted-signal` envelopes carrying encrypted browser SDP and ICE messages.
+- Legacy plaintext `offer` / `answer` / `ice-candidate` messages from the Python bot; browser clients reject these and never fall back to plaintext.
 - `DISCOVERY_PUBLISH` packets to store public posts, recommendations, and signed identity profiles. Identity profiles are published independently when the local profile is created or updated.
 - `DISCOVERY_GET` packets to fetch public posts; the server replies with a `DISCOVERY_RESULT` packet.
 - `PEER_POOL_GET` / `PEER_POOL_RESULT` packets to fetch possible peers.
@@ -219,7 +219,7 @@ is documented in [`docs/network-protocol.md`](docs/network-protocol.md).
 
 ## Notes
 
-- Private keys remain on the device and are never sent to the server.
+- Private keys remain on the device and are never sent to the server. The server cannot distinguish client implementations from their fingerprint-only registration, so browser-to-Python negotiation remains unavailable until the bot adopts encrypted envelopes.
 
 # Mycelium Protocol (MYP) v1 Draft
 

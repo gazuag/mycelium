@@ -15,7 +15,7 @@ export interface InboxServiceOptions {
   saveBackfillState?: (identityKey: string, state: InboxBackfillState | null) => Promise<unknown>;
   events: DmEvents;
   controllerConfig?: Partial<InboxControllerConfig>;
-  onValidatedObject?: (peerId: string, object: DistributedObject) => void;
+  onStoredObject?: (peerId: string, object: DistributedObject) => void;
   now?: () => Date;
   setTimer?: (callback: () => void, delayMs: number) => unknown;
   clearTimer?: (timer: unknown) => void;
@@ -30,7 +30,7 @@ export function createInboxService({
   loadBackfillState,
   saveBackfillState,
   events,
-  onValidatedObject,
+  onStoredObject,
   controllerConfig,
   now,
   setTimer,
@@ -62,7 +62,7 @@ export function createInboxService({
     saveCursor,
     loadBackfillState,
     saveBackfillState,
-    onValidatedObject,
+    onStoredObject,
     now,
     onStored: (objects) => objects.forEach(notifyObjectStored)
   });

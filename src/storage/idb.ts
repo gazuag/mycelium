@@ -5,7 +5,7 @@ import type { InboxBackfillState } from '../object-layer/inbox-sync';
 import type { FeedCursor } from '../object-layer/types';
 
 const DB_NAME = 'mycelium_p2p';
-const DB_VERSION = 12;
+const DB_VERSION = 13;
 const IDENTITY_STORE = 'identity';
 const CONTACT_STORE = 'contacts';
 export const PEER_METADATA_STATE_STORE = 'peer_metadata_state';
@@ -16,6 +16,7 @@ const FEED_CURSOR_STORE = 'feed_cursors';
 export const PEER_CONNECTION_OBSERVATION_STORE = 'peer_connection_observations';
 export const FIND_FORWARDING_OBSERVATION_STORE = 'find_forwarding_observations';
 export const OBJECT_SUPPLY_OBSERVATION_STORE = 'object_supply_observations';
+export const MAX_CONNECTION_OBSERVATION_SESSIONS = 20;
 let identityLoadPromise: Promise<CompleteLocalIdentityRecord | null> | null = null;
 
 interface InboxCursorRecord {
@@ -160,6 +161,22 @@ export async function openDatabase() {
           const identity = cursor.value as LocalIdentityRecord;
           if (identity.key === 'local' && identity.metadataSequence === undefined) {
             cursor.update({ ...identity, metadataSequence: 0 });
+          }
+          cursor.continue();
+        };
+      }
+      if (event.oldVersion < 13) {
+        const connections = request.transaction!.objectStore(PEER_CONNECTION_OBSERVATION_STORE);
+        const cursorRequest = connections.openCursor();
+        cursorRequest.onsuccess = () => {
+          const cursor = cursorRequest.result;
+          if (!cursor) return;
+          const observation = cursor.value as { success_count?: unknown; [key: string]: unknown };
+          const successCount = Number.isSafeInteger(observation.success_count)
+            ? Math.min(MAX_CONNECTION_OBSERVATION_SESSIONS, Math.max(0, observation.success_count as number))
+            : 0;
+          if (observation.success_count !== successCount) {
+            cursor.update({ ...observation, success_count: successCount });
           }
           cursor.continue();
         };
