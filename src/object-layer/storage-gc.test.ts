@@ -308,6 +308,73 @@ describe('IndexedDbObjectStore garbage collection', () => {
     expect(await store.get(post.object_id)).toEqual(post);
   });
 
+  it('maintains object and observation accounting through sustained writes and repeated GC', async () => {
+    await deleteObjectDatabase();
+    const pair = await generateIdentityKeyPair();
+    const identity = createObjectIdentity({
+      id: 'gc-sustained-churn',
+      publicKey: await exportPublicKey(pair.publicKey),
+      privateKey: await exportPrivateKey(pair.privateKey)
+    });
+    let now = new Date(NOW);
+    const maxStorageBytes = MIN_OBJECT_STORAGE_BYTES;
+    const highWaterRatio = 0.001;
+    const lowWaterRatio = 0.0008;
+    const usageUpdates: number[] = [];
+    const store = new IndexedDbObjectStore({
+      maxStorageBytes,
+      highWaterRatio,
+      lowWaterRatio,
+      now: () => now,
+      onStorageUsageChange: bytes => usageUpdates.push(bytes)
+    });
+    const insertedIds: string[] = [];
+    let triggeredCollections = 0;
+    const collectGarbage = store.collectGarbage.bind(store);
+    store.collectGarbage = async () => {
+      const result = await collectGarbage();
+      if (result.triggered) triggeredCollections += 1;
+      return result;
+    };
+
+    for (let index = 0; index < 250; index += 1) {
+      now = new Date(NOW.getTime() + index * 1_000);
+      const post = await createSignedObject({
+        object_type: 'mycelium.post',
+        created_at: now.toISOString(),
+        payload: { content: `sustained GC write ${index}: ${'x'.repeat(2_048)}` },
+        replication_policy: {}
+      }, identity);
+      insertedIds.push(post.object_id);
+      await store.put(post);
+      expect(usageUpdates[usageUpdates.length - 1]).toBeLessThanOrEqual(maxStorageBytes * highWaterRatio);
+    }
+
+    const storedObjects = await store.query({ object_type: 'mycelium.post' });
+    const observations = await readObjectObservationRecords();
+    const observationById = new Map(observations.map(record => [record.object_id, record]));
+    expect(triggeredCollections).toBeGreaterThan(10);
+    expect(storedObjects.length).toBeLessThan(insertedIds.length);
+    expect(storedObjects.length).toBeGreaterThan(0);
+    expect(observations).toHaveLength(storedObjects.length);
+    expect(observationById.size).toBe(storedObjects.length);
+    expect(await store.get(insertedIds[0])).toBeNull();
+    expect(await store.get(insertedIds[insertedIds.length - 1])).not.toBeNull();
+
+    const measuredBytes = storedObjects.reduce((total, object) => {
+      const observation = observationById.get(object.object_id);
+      expect(observation).toBeDefined();
+      return total + getStoredObjectByteSize(object)
+        + getObservationRecordByteSize(object.object_id, observation!.observed_at);
+    }, 0);
+    expect(usageUpdates[usageUpdates.length - 1]).toBe(measuredBytes);
+
+    const settled = await store.collectGarbage();
+    expect(settled.triggered).toBe(false);
+    expect(settled.bytesBefore).toBe(measuredBytes);
+    expect(settled.bytesAfter).toBe(measuredBytes);
+  });
+
   it('keeps observation records synchronized through repeated insert/delete/reinsert cycles', async () => {
     await deleteObjectDatabase();
     const pair = await generateIdentityKeyPair();
@@ -456,22 +523,26 @@ describe('IndexedDbObjectStore garbage collection', () => {
   });
 });
 
-async function readObjectObservationCount(): Promise<number> {
+async function readObjectObservationRecords(): Promise<Array<{ object_id: string; observed_at: string }>> {
   const database = await new Promise<IDBDatabase>((resolve, reject) => {
     const request = indexedDB.open('mycelium_objects');
     request.onsuccess = () => resolve(request.result);
     request.onerror = () => reject(request.error);
   });
   try {
-    return await new Promise<number>((resolve, reject) => {
+    return await new Promise((resolve, reject) => {
       const transaction = database.transaction('object_observations', 'readonly');
-      const request = transaction.objectStore('object_observations').count();
+      const request = transaction.objectStore('object_observations').getAll();
       request.onsuccess = () => resolve(request.result);
       request.onerror = () => reject(request.error);
     });
   } finally {
     database.close();
   }
+}
+
+async function readObjectObservationCount(): Promise<number> {
+  return (await readObjectObservationRecords()).length;
 }
 
 function deleteObjectDatabase(): Promise<void> {

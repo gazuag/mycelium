@@ -274,3 +274,9 @@ The first unpaced 20-cycle attempt correctly hit the discovery server's producti
 Full regression was rerun after the previous reconnect fix: 1,148 TypeScript tests across 115 files, 66 Python peer tests, and 50 discovery-server tests passed. TypeScript compilation, the default production build, the libp2p-enabled production build, and `git diff --check` passed. The existing main application chunk-size warning remains; the libp2p browser transport remains separately lazy-loaded at 151.72 kB (50.85 kB gzip).
 
 This is repeated local page-reload churn, not a long-duration NAT-change or GC-scheduler soak. The next stability work should exercise sustained object production/storage pressure and controlled peer churn over longer wall-clock sessions before considering a transport cutover.
+
+## 2026-11-27 — Sustained object-storage GC churn test
+
+Extended the IndexedDB object-store GC suite with a sustained-write test. It creates 250 independently signed posts with increasing observation times while using the supported 100 MB minimum allocation and low test-only watermarks. The real `IndexedDbObjectStore.put()` path invokes collection after each admission. The test observes more than ten actual GC triggers, confirms usage remains below the high-water threshold after every write, verifies the oldest objects are evicted before the newest, and checks that every retained object has exactly one matching observation record. It independently recomputes stored object plus observation bytes and matches the store's reported usage; a settled follow-up collection is a no-op.
+
+The focused storage-GC suite passes all 19 tests. This exercises repeated GC transactions under sustained writes and accounting pressure, but it does not simulate the app's periodic scheduler over hours or sustained network churn. That remains separate soak work.
