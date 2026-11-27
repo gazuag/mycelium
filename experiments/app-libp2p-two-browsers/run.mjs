@@ -98,6 +98,12 @@ const soakDurationArg = process.argv.find(argument => argument.startsWith('--soa
 const soakDurationMs = soakDurationArg ? Number(soakDurationArg.split('=')[1]) : 0
 const soakIntervalArg = process.argv.find(argument => argument.startsWith('--soak-interval-ms='))
 const soakIntervalMs = soakIntervalArg ? Number(soakIntervalArg.split('=')[1]) : 10_000
+const discoveryOutageArg = process.argv.find(argument => argument.startsWith('--discovery-outage-duration-ms='))
+const discoveryOutageDurationMs = discoveryOutageArg ? Number(discoveryOutageArg.split('=')[1]) : 0
+const relayOutageArg = process.argv.find(argument => argument.startsWith('--relay-outage-duration-ms='))
+const relayOutageDurationMs = relayOutageArg ? Number(relayOutageArg.split('=')[1]) : 0
+const helperOutageArg = process.argv.find(argument => argument.startsWith('--helper-outage-duration-ms='))
+const helperOutageDurationMs = helperOutageArg ? Number(helperOutageArg.split('=')[1]) : 0
 if (!Number.isInteger(reloadCycles) || reloadCycles < 1 || reloadCycles > 20) {
   throw new Error('--reload-cycles must be an integer between 1 and 20')
 }
@@ -109,6 +115,18 @@ if (!Number.isInteger(soakDurationMs) || soakDurationMs < 0 || soakDurationMs > 
 }
 if (!Number.isInteger(soakIntervalMs) || soakIntervalMs < 1_000 || soakIntervalMs > 60_000) {
   throw new Error('--soak-interval-ms must be an integer between 1000 and 60000')
+}
+if (!Number.isInteger(discoveryOutageDurationMs) || discoveryOutageDurationMs < 0 || discoveryOutageDurationMs > 3_600_000) {
+  throw new Error('--discovery-outage-duration-ms must be an integer between 0 and 3600000')
+}
+if (!Number.isInteger(relayOutageDurationMs) || relayOutageDurationMs < 0 || relayOutageDurationMs > 3_600_000) {
+  throw new Error('--relay-outage-duration-ms must be an integer between 0 and 3600000')
+}
+if (!Number.isInteger(helperOutageDurationMs) || helperOutageDurationMs < 0 || helperOutageDurationMs > 3_600_000) {
+  throw new Error('--helper-outage-duration-ms must be an integer between 0 and 3600000')
+}
+if ([discoveryOutageDurationMs, relayOutageDurationMs, helperOutageDurationMs].filter(value => value > 0).length > 1) {
+  throw new Error('Choose only one discovery, relay, or combined helper outage per run')
 }
 const temp = await mkdtemp(join(tmpdir(), 'mycelium-app-libp2p-'))
 const cert = join(temp, 'localhost-cert.pem')
@@ -124,28 +142,37 @@ execFileSync('openssl', ['req', '-x509', '-newkey', 'rsa:2048', '-nodes',
 let discovery, relay, web, browser
 const contexts = []
 try {
-  discovery = spawn(serverPython, [serverScript], {
-    cwd: join(root, 'mycelium-server'),
-    env: { ...process.env, PYTHONUNBUFFERED: '1', MYCELIUM_LOG_LEVEL: 'INFO',
-      SIGNAL_HOST: '127.0.0.1', SIGNAL_PORT: String(signalPort),
-      TLS_CERT_PATH: cert, TLS_KEY_PATH: key, DISCOVERY_DB_PATH: database,
-      TRANSPORT_BINDING_NAMESPACE: 'mycelium:mainnet' },
-    stdio: ['ignore', 'pipe', 'pipe']
-  })
-  attachLines(discovery, 'discovery')
-  await waitLine(discovery, line => line.includes('Secure server started on wss://'), 20_000, 'isolated discovery server')
-  const discoveryUrl = `wss://localhost:${signalPort}`
+  const startDiscovery = async () => {
+    const child = spawn(serverPython, [serverScript], {
+      cwd: join(root, 'mycelium-server'),
+      env: { ...process.env, PYTHONUNBUFFERED: '1', MYCELIUM_LOG_LEVEL: 'INFO',
+        SIGNAL_HOST: '127.0.0.1', SIGNAL_PORT: String(signalPort),
+        TLS_CERT_PATH: cert, TLS_KEY_PATH: key, DISCOVERY_DB_PATH: database,
+        TRANSPORT_BINDING_NAMESPACE: 'mycelium:mainnet' },
+      stdio: ['ignore', 'pipe', 'pipe']
+    })
+    attachLines(child, 'discovery')
+    await waitLine(child, line => line.includes('Secure server started on wss://'), 20_000, 'isolated discovery server')
+    return child
+  }
+  const startRelay = async () => {
+    const child = spawn(process.execPath, [relayScript], {
+      cwd: join(root, 'services/libp2p-relay'),
+      env: { ...process.env, RELAY_BIND_HOST: '127.0.0.1', RELAY_PORT: String(relayPort),
+        RELAY_PUBLIC_HOST: 'localhost', RELAY_TLS_CERT: cert, RELAY_TLS_KEY: key,
+        RELAY_IDENTITY_KEY_PATH: join(temp, 'relay-identity.key') },
+      stdio: ['ignore', 'pipe', 'pipe']
+    })
+    attachLines(child, 'relay')
+    const line = await waitLine(child, value => value.startsWith('RELAY_DIAL_MULTIADDR='), 30_000, 'local WSS Circuit Relay v2')
+    return { child, multiaddr: line.slice('RELAY_DIAL_MULTIADDR='.length).trim() }
+  }
 
-  relay = spawn(process.execPath, [relayScript], {
-    cwd: join(root, 'services/libp2p-relay'),
-    env: { ...process.env, RELAY_BIND_HOST: '127.0.0.1', RELAY_PORT: String(relayPort),
-      RELAY_PUBLIC_HOST: 'localhost', RELAY_TLS_CERT: cert, RELAY_TLS_KEY: key,
-      RELAY_IDENTITY_KEY_PATH: join(temp, 'relay-identity.key') },
-    stdio: ['ignore', 'pipe', 'pipe']
-  })
-  attachLines(relay, 'relay')
-  const relayLine = await waitLine(relay, line => line.startsWith('RELAY_DIAL_MULTIADDR='), 30_000, 'local WSS Circuit Relay v2')
-  const relayMultiaddr = relayLine.slice('RELAY_DIAL_MULTIADDR='.length).trim()
+  discovery = await startDiscovery()
+  const discoveryUrl = 'wss://localhost:' + signalPort
+  const initialRelay = await startRelay()
+  relay = initialRelay.child
+  const relayMultiaddr = initialRelay.multiaddr
 
   web = spawn(vite, ['--host', '127.0.0.1', '--port', String(webPort), '--strictPort'], {
     cwd: root,
@@ -353,6 +380,128 @@ try {
     state.logs.some(line => line.includes('Libp2p session to ') && line.includes('falling back to WebRTC')))
   if (reconnectFallback) throw new Error('Browser reload recovery unexpectedly fell back to legacy WebRTC')
 
+  const outageMode = discoveryOutageDurationMs > 0
+    ? 'discovery'
+    : relayOutageDurationMs > 0
+      ? 'relay'
+      : helperOutageDurationMs > 0
+        ? 'helpers'
+        : null
+  const outageDurationMs = discoveryOutageDurationMs || relayOutageDurationMs || helperOutageDurationMs
+  const outageResults = []
+  if (outageMode && outageDurationMs > 0) {
+    if (outageMode === 'discovery' || outageMode === 'helpers') {
+      console.log('Stopping the isolated discovery server')
+      await stop(discovery)
+      discovery = null
+    }
+    if (outageMode === 'relay' || outageMode === 'helpers') {
+      console.log('Stopping the isolated circuit relay')
+      await stop(relay)
+      relay = null
+    }
+    console.log('Keeping both browser pages alive during the ' + outageMode + ' outage')
+    const outageDeadline = Date.now() + outageDurationMs
+    let iteration = 0
+    while (Date.now() < outageDeadline) {
+      await Promise.all([
+        pages[0].page.waitForFunction(peerId =>
+          window.__MYCELIUM_E2E__.state().connectedPeers.includes(peerId),
+        peerB, { timeout: 15_000 }),
+        pages[1].page.waitForFunction(peerId =>
+          window.__MYCELIUM_E2E__.state().connectedPeers.includes(peerId),
+        peerA, { timeout: 15_000 })
+      ])
+
+      const senderIndex = iteration % 2
+      const receiverIndex = 1 - senderIndex
+      const sender = pages[senderIndex].page
+      const receiver = pages[receiverIndex].page
+      const senderPeerId = senderIndex === 0 ? peerA : peerB
+      const receiverPeerId = receiverIndex === 0 ? peerA : peerB
+      const content = 'libp2p ' + outageMode + ' outage soak ' + (iteration + 1)
+      const outageObjectId = await sender.evaluate(value =>
+        window.__MYCELIUM_E2E__.createLocalTestPost(value), content)
+      await sender.evaluate(({ objectId, peerId }) =>
+        window.__MYCELIUM_E2E__.sendObject(objectId, peerId),
+      { objectId: outageObjectId, peerId: receiverPeerId })
+      await receiver.waitForFunction(async value =>
+        (await window.__MYCELIUM_E2E__.objectIdForPost(value)) !== null,
+      content, { timeout: 20_000 })
+      const outageFind = await receiver.evaluate(({ objectId, peerId }) =>
+        window.__MYCELIUM_E2E__.findObject(objectId, peerId),
+      { objectId: outageObjectId, peerId: senderPeerId })
+      if (!outageFind.found) {
+        throw new Error(outageMode + '-outage FIND failed on iteration ' + (iteration + 1))
+      }
+
+      const states = await Promise.all(pages.map(({ page }) =>
+        page.evaluate(() => window.__MYCELIUM_E2E__.state())))
+      if (states.some(state =>
+        state.logs.some(line => line.includes('Libp2p session to ') && line.includes('falling back to WebRTC')))) {
+        throw new Error(outageMode + ' outage unexpectedly caused legacy WebRTC fallback on iteration ' + (iteration + 1))
+      }
+      outageResults.push({
+        iteration: iteration + 1,
+        sender: senderIndex === 0 ? 'browser-a' : 'browser-b',
+        objectId: outageObjectId,
+        found: true
+      })
+      iteration += 1
+
+      const remainingMs = outageDeadline - Date.now()
+      if (remainingMs > 0) {
+        await new Promise(resolve => setTimeout(resolve, Math.min(soakIntervalMs, remainingMs)))
+      }
+    }
+  }
+
+  let helpersRestored = false
+  let postOutageRecovery = null
+  if (outageMode === 'discovery' || outageMode === 'helpers') {
+    if (outageMode === 'helpers') {
+      const restoredRelay = await startRelay()
+      relay = restoredRelay.child
+      if (restoredRelay.multiaddr !== relayMultiaddr) {
+        throw new Error('Restarted circuit relay did not retain its transport Peer ID and dial address')
+      }
+    }
+    discovery = await startDiscovery()
+    const beforeRefreshCounts = await Promise.all(pages.map(({ page }) =>
+      page.evaluate(() => window.__MYCELIUM_E2E__.state().logs
+        .filter(line => line.includes('Resolved signed libp2p transport bindings for ')).length)))
+    await Promise.all(pages.map(({ page }) => page.waitForFunction(() =>
+      window.__MYCELIUM_E2E__.state().signallingStatus === 'connected',
+    { timeout: 45_000 })))
+    await Promise.all(pages.map(({ page }, index) => page.waitForFunction(previousCount =>
+      window.__MYCELIUM_E2E__.state().logs
+        .filter(line => line.includes('Resolved signed libp2p transport bindings for ')).length > previousCount,
+    beforeRefreshCounts[index], { timeout: 30_000 })))
+    await Promise.all([
+      pages[0].page.waitForFunction(peerId =>
+        window.__MYCELIUM_E2E__.state().connectedPeers.includes(peerId),
+      peerB, { timeout: 15_000 }),
+      pages[1].page.waitForFunction(peerId =>
+        window.__MYCELIUM_E2E__.state().connectedPeers.includes(peerId),
+      peerA, { timeout: 15_000 })
+    ])
+    const recoveryContent = 'libp2p peer session after helper restoration'
+    const recoveryObjectId = await pages[0].page.evaluate(value =>
+      window.__MYCELIUM_E2E__.createLocalTestPost(value), recoveryContent)
+    await pages[0].page.evaluate(({ objectId, peerId }) =>
+      window.__MYCELIUM_E2E__.sendObject(objectId, peerId),
+    { objectId: recoveryObjectId, peerId: peerB })
+    await pages[1].page.waitForFunction(async value =>
+      (await window.__MYCELIUM_E2E__.objectIdForPost(value)) !== null,
+    recoveryContent, { timeout: 20_000 })
+    const recoveryFind = await pages[1].page.evaluate(({ objectId, peerId }) =>
+      window.__MYCELIUM_E2E__.findObject(objectId, peerId),
+    { objectId: recoveryObjectId, peerId: peerA })
+    if (!recoveryFind.found) throw new Error('Post-helper-restoration FIND failed')
+    postOutageRecovery = { objectId: recoveryObjectId, found: true }
+    helpersRestored = true
+  }
+
   console.log('APP_LIBP2P_SMOKE_PASS ' + JSON.stringify({
     peerA, peerB,
     browserAConnectedPeers: finalA.connectedPeers,
@@ -367,6 +516,11 @@ try {
     soakDurationMs,
     soakIntervalMs,
     soakResults,
+    outageMode,
+    outageDurationMs,
+    outageResults,
+    helpersRestored,
+    postOutageRecovery,
     reloadCycles,
     reloadDelayMs,
     reloadResults,

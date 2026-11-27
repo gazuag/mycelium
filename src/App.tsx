@@ -327,6 +327,7 @@ function App() {
   const pendingLibp2pPeerIdsRef = useRef(new Set<string>());
   const libp2pPeerConnectRef = useRef<((peerId: string) => Promise<boolean>) | null>(null);
   const libp2pRefreshContactsRef = useRef<(() => Promise<void>) | null>(null);
+  const libp2pRuntimeEnsureRef = useRef<((socket: WebSocket) => void) | null>(null);
   const authenticatedPeerManagersRef = useRef(new WeakSet<PeerConnectionManager>());
   const authenticatedPeerAuthorsRef = useRef<AuthenticatedPeerAuthorMap<PeerConnectionManager>>(new Map());
   const onlinePeerDiscoveryStartedRef = useRef(new WeakSet<PeerConnectionManager>());
@@ -3653,11 +3654,11 @@ function App() {
 
   useEffect(() => {
     if (import.meta.env.VITE_LIBP2P_RUNTIME_ENABLED !== 'true') return;
-    if (!identity || !contactsLoaded || signallingStatus !== 'connected') return;
-    const socket = signallingSocketRef.current;
-    if (!socket || socket.readyState !== WebSocket.OPEN) return;
+    if (!identity || !contactsLoaded) return;
 
     let active = true;
+    let startPromise: Promise<void> | null = null;
+    let refreshContacts: (() => Promise<void>) | null = null;
     let transport: import('./p2p/browser-libp2p-transport').BrowserLibp2pTransport | null = null;
     let sessions: import('./p2p/libp2p-peer-session').BrowserLibp2pPeerSessionAdapter | null = null;
     let stopPromise: Promise<void> | null = null;
@@ -3673,17 +3674,24 @@ function App() {
 
     const stop = () => {
       if (stopPromise) return stopPromise;
-      stopPromise = (async () => {
+      const stoppingSessions = sessions;
+      const stoppingTransport = transport;
+      sessions = null;
+      transport = null;
+      const pendingStop = (async () => {
         try {
-          await sessions?.stop();
+          await stoppingSessions?.stop();
         } finally {
-          await transport?.stop();
+          await stoppingTransport?.stop();
         }
       })();
+      stopPromise = pendingStop.finally(() => {
+        stopPromise = null;
+      });
       return stopPromise;
     };
 
-    const start = async () => {
+    const start = async (initialSocket: WebSocket) => {
       const [transportModule, sessionModule] = await Promise.all([
         import('./p2p/browser-libp2p-transport'),
         import('./p2p/libp2p-peer-session')
@@ -3700,7 +3708,7 @@ function App() {
         ...(localTestNodeFactory ? { createNode: localTestNodeFactory } : {})
       });
       addLog('Starting additive browser libp2p transport runtime');
-      const started = await transport.start(socket);
+      const started = await transport.start(initialSocket);
       if (!active) return;
       if (!started.published) {
         addLog(`Browser libp2p node ${started.peerId} is running without a published relay address; keeping WebRTC as the application transport`);
@@ -3832,8 +3840,9 @@ function App() {
             if (!active || blockedPeersRef.current.has(fingerprint)) return false;
             libp2pFallbackPeerIdsRef.current.add(fingerprint);
             addLog(`Libp2p session to ${fingerprint} failed; falling back to WebRTC: ${error instanceof Error ? error.message : String(error)}`);
-            if (socket.readyState === WebSocket.OPEN) {
-              requestPeerOffer(fingerprint, peerManagersRef.current[fingerprint], socket, true);
+            const currentSocket = signallingSocketRef.current;
+            if (currentSocket?.readyState === WebSocket.OPEN) {
+              requestPeerOffer(fingerprint, peerManagersRef.current[fingerprint], currentSocket, true);
             }
             return false;
           }
@@ -3844,7 +3853,10 @@ function App() {
 
       libp2pPeerConnectRef.current = connectPeer;
 
-      const refreshContacts = async () => {
+      refreshContacts = async () => {
+        const currentSocket = signallingSocketRef.current;
+        if (!currentSocket || currentSocket.readyState !== WebSocket.OPEN) return;
+        transport?.setSignallingSocket(currentSocket);
         if (refreshInFlight) {
           refreshPending = true;
           return;
@@ -3869,7 +3881,7 @@ function App() {
 
             let bindingsByFingerprint: Map<string, import('./crypto/transport-binding').SignedTransportBinding[]>;
             try {
-              bindingsByFingerprint = await transport!.fetchBindingsForContacts(socket, knownFingerprints);
+              bindingsByFingerprint = await transport!.fetchBindingsForContacts(currentSocket, knownFingerprints);
             } catch (error) {
               const partial = error && typeof error === 'object'
                 ? (error as { partialResults?: unknown }).partialResults
@@ -3884,9 +3896,9 @@ function App() {
                 || !(bindingsByFingerprint.get(fingerprint)?.length));
               if (missingFingerprints.length === 0) break;
               await new Promise((resolve) => window.setTimeout(resolve, 1000));
-              if (!active || socket.readyState !== WebSocket.OPEN) break;
+              if (!active || currentSocket.readyState !== WebSocket.OPEN) break;
               try {
-                const retriedBindings = await transport!.fetchBindingsForContacts(socket, missingFingerprints);
+                const retriedBindings = await transport!.fetchBindingsForContacts(currentSocket, missingFingerprints);
                 for (const [fingerprint, records] of retriedBindings) bindingsByFingerprint.set(fingerprint, records);
               } catch (error) {
                 const partial = error && typeof error === 'object'
@@ -3952,21 +3964,37 @@ function App() {
         }
       };
 
+      if (!refreshContacts) throw new Error('Libp2p contact refresh was not initialized');
       libp2pRefreshContactsRef.current = refreshContacts;
       bindingRefreshInterval = window.setInterval(() => {
-        void refreshContacts().catch((error: unknown) => {
+        void refreshContacts?.().catch((error: unknown) => {
           addLog(`Periodic libp2p binding refresh failed: ${error instanceof Error ? error.message : String(error)}`);
         });
       }, 15 * 60 * 1000);
       await refreshContacts();
     };
 
-    void start().catch((error: unknown) => {
-      if (active) addLog(`Browser libp2p application transport startup failed; WebRTC remains available: ${error instanceof Error ? error.message : String(error)}`);
-      void stop().catch((stopError: unknown) => {
-        addLog(`Browser libp2p transport cleanup failed: ${stopError instanceof Error ? stopError.message : String(stopError)}`);
+    const ensureRuntime = (socket: WebSocket) => {
+      if (!active || socket.readyState !== WebSocket.OPEN) return;
+      if (transport && sessions && refreshContacts) {
+        void refreshContacts().catch((error: unknown) => {
+          addLog('Libp2p binding refresh after signalling reconnect failed: ' + (error instanceof Error ? error.message : String(error)));
+        });
+        return;
+      }
+      if (startPromise) return;
+      startPromise = start(socket).catch((error: unknown) => {
+        startPromise = null;
+        if (active) addLog('Browser libp2p application transport startup failed; WebRTC remains available: ' + (error instanceof Error ? error.message : String(error)));
+        void stop().catch((stopError: unknown) => {
+          addLog('Browser libp2p transport cleanup failed: ' + (stopError instanceof Error ? stopError.message : String(stopError)));
+        });
       });
-    });
+    };
+
+    libp2pRuntimeEnsureRef.current = ensureRuntime;
+    const initialSocket = signallingSocketRef.current;
+    if (initialSocket?.readyState === WebSocket.OPEN) ensureRuntime(initialSocket);
 
     return () => {
       active = false;
@@ -3976,11 +4004,19 @@ function App() {
       pendingLibp2pPeerIdsRef.current.clear();
       libp2pPeerConnectRef.current = null;
       libp2pRefreshContactsRef.current = null;
+      libp2pRuntimeEnsureRef.current = null;
       void stop().catch((error: unknown) => {
         addLog(`Browser libp2p transport shutdown failed: ${error instanceof Error ? error.message : String(error)}`);
       });
     };
-  }, [identity, contactsLoaded, signallingStatus]);
+  }, [identity, contactsLoaded]);
+
+  useEffect(() => {
+    if (import.meta.env.VITE_LIBP2P_RUNTIME_ENABLED !== 'true' || signallingStatus !== 'connected') return;
+    const socket = signallingSocketRef.current;
+    if (!socket || socket.readyState !== WebSocket.OPEN) return;
+    libp2pRuntimeEnsureRef.current?.(socket);
+  }, [signallingStatus]);
 
   useEffect(() => {
     if (import.meta.env.VITE_LIBP2P_RUNTIME_ENABLED !== 'true') return;

@@ -459,6 +459,18 @@ export class BrowserLibp2pTransport {
     return this.peerId;
   }
 
+  setSignallingSocket(socket: WebSocket): void {
+    if (this.stopped || !this.bindingRefreshContext) {
+      throw new Error('Browser libp2p transport has no active binding publication context');
+    }
+    this.bindingRefreshContext = { ...this.bindingRefreshContext, socket };
+    if (this.bindingRefreshTimer !== null) {
+      clearTimeout(this.bindingRefreshTimer);
+      this.bindingRefreshTimer = null;
+    }
+    this.scheduleBindingRefresh(0);
+  }
+
   getNode(): BrowserLibp2pNode | null {
     return this.node;
   }

@@ -203,6 +203,42 @@ describe('BrowserLibp2pTransport', () => {
     await transportB.stop();
   });
 
+  it('updates the binding publication socket without restarting the peer node', async () => {
+    const identity = await makeIdentity();
+    const relayPeerId = peerIdFromPrivateKey(await generateKeyPair('Ed25519')).toString();
+    const relayMultiaddr = `/dns4/relay.example.net/tcp/443/tls/ws/p2p/${relayPeerId}`;
+    let advertisedPort = 443;
+    const node = fakeNode(() => {
+      const peerId = transport.localPeerId;
+      return peerId
+        ? [multiaddr(`/dns4/relay.example.net/tcp/${advertisedPort}/tls/ws/p2p/${relayPeerId}/p2p-circuit/webrtc/p2p/${peerId}`)]
+        : [];
+    });
+    const publishBinding = vi.fn(async (_socket: WebSocket, record: SignedTransportBinding) => record.binding.revision);
+    const transport = new BrowserLibp2pTransport(identity, {
+      relayMultiaddr,
+      addressChangeDebounceMs: 1,
+      createNode: async () => node as never,
+      publishBinding
+    });
+    const firstSocket = { readyState: 1 } as WebSocket;
+    const replacementSocket = { readyState: 1 } as WebSocket;
+
+    await transport.start(firstSocket);
+    expect(publishBinding).toHaveBeenCalledOnce();
+    advertisedPort = 444;
+    transport.setSignallingSocket(replacementSocket);
+    await vi.waitFor(() => expect(publishBinding).toHaveBeenCalledTimes(2));
+
+    expect(publishBinding.mock.calls[0]?.[0]).toBe(firstSocket);
+    expect(publishBinding.mock.calls[1]?.[0]).toBe(replacementSocket);
+    expect(publishBinding.mock.calls[1]?.[1].binding.revision).toBe(1);
+    expect(publishBinding.mock.calls[1]?.[1].binding.address_leases[0].address).toContain('/tcp/444/');
+    expect(node.start).toHaveBeenCalledOnce();
+    expect(node.stop).not.toHaveBeenCalled();
+    await transport.stop();
+  });
+
   it('renews a binding lease with a higher revision before it expires', async () => {
     const identity = await makeIdentity();
     const relayPeerId = peerIdFromPrivateKey(await generateKeyPair('Ed25519')).toString();
