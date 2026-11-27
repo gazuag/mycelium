@@ -106,6 +106,10 @@ const helperOutageArg = process.argv.find(argument => argument.startsWith('--hel
 const helperOutageDurationMs = helperOutageArg ? Number(helperOutageArg.split('=')[1]) : 0
 const discoveryStartDelayArg = process.argv.find(argument => argument.startsWith('--discovery-start-delay-ms='))
 const discoveryStartDelayMs = discoveryStartDelayArg ? Number(discoveryStartDelayArg.split('=')[1]) : 0
+const freezeDurationArg = process.argv.find(argument => argument.startsWith('--freeze-duration-ms='))
+const freezeDurationMs = freezeDurationArg ? Number(freezeDurationArg.split('=')[1]) : 0
+const freezePeerArg = process.argv.find(argument => argument.startsWith('--freeze-peer='))
+const freezePeer = freezePeerArg ? freezePeerArg.split('=')[1] : 'browser-a'
 if (!Number.isInteger(reloadCycles) || reloadCycles < 1 || reloadCycles > 20) {
   throw new Error('--reload-cycles must be an integer between 1 and 20')
 }
@@ -132,6 +136,12 @@ if ([discoveryOutageDurationMs, relayOutageDurationMs, helperOutageDurationMs].f
 }
 if (!Number.isInteger(discoveryStartDelayMs) || discoveryStartDelayMs < 0 || discoveryStartDelayMs > 60_000) {
   throw new Error('--discovery-start-delay-ms must be an integer between 0 and 60000')
+}
+if (!Number.isInteger(freezeDurationMs) || freezeDurationMs < 0 || freezeDurationMs > 120_000) {
+  throw new Error('--freeze-duration-ms must be an integer between 0 and 120000')
+}
+if (freezePeer !== 'browser-a' && freezePeer !== 'browser-b') {
+  throw new Error('--freeze-peer must be browser-a or browser-b')
 }
 const temp = await mkdtemp(join(tmpdir(), 'mycelium-app-libp2p-'))
 const cert = join(temp, 'localhost-cert.pem')
@@ -394,6 +404,53 @@ try {
     state.logs.some(line => line.includes('Libp2p session to ') && line.includes('falling back to WebRTC')))
   if (reconnectFallback) throw new Error('Browser reload recovery unexpectedly fell back to legacy WebRTC')
 
+  let freezeResult = null
+  if (freezeDurationMs > 0) {
+    const frozenIndex = freezePeer === 'browser-a' ? 0 : 1
+    const frozenPage = pages[frozenIndex].page
+    const frozenPeerId = frozenIndex === 0 ? peerA : peerB
+    const remotePeerId = frozenIndex === 0 ? peerB : peerA
+    const cdp = await frozenPage.context().newCDPSession(frozenPage)
+    try {
+      console.log('Freezing ' + freezePeer + ' page for ' + freezeDurationMs + ' ms')
+      await cdp.send('Page.setWebLifecycleState', { state: 'frozen' })
+      await new Promise(resolve => setTimeout(resolve, freezeDurationMs))
+      await cdp.send('Page.setWebLifecycleState', { state: 'active' })
+    } finally {
+      await cdp.detach()
+    }
+
+    await Promise.all([
+      pages[0].page.waitForFunction(peerId =>
+        window.__MYCELIUM_E2E__.state().connectedPeers.includes(peerId),
+      peerB, { timeout: 45_000 }),
+      pages[1].page.waitForFunction(peerId =>
+        window.__MYCELIUM_E2E__.state().connectedPeers.includes(peerId),
+      peerA, { timeout: 45_000 })
+    ])
+    const frozenContent = 'libp2p page session after browser freeze'
+    const frozenObjectId = await frozenPage.evaluate(value =>
+      window.__MYCELIUM_E2E__.createLocalTestPost(value), frozenContent)
+    await frozenPage.evaluate(({ objectId, peerId }) =>
+      window.__MYCELIUM_E2E__.sendObject(objectId, peerId),
+    { objectId: frozenObjectId, peerId: remotePeerId })
+    const remotePage = pages[1 - frozenIndex].page
+    await remotePage.waitForFunction(async value =>
+      (await window.__MYCELIUM_E2E__.objectIdForPost(value)) !== null,
+    frozenContent, { timeout: 20_000 })
+    const frozenFind = await remotePage.evaluate(({ objectId, peerId }) =>
+      window.__MYCELIUM_E2E__.findObject(objectId, peerId),
+    { objectId: frozenObjectId, peerId: frozenPeerId })
+    if (!frozenFind.found) throw new Error('Post-freeze FIND failed')
+    const freezeStates = await Promise.all(pages.map(({ page }) =>
+      page.evaluate(() => window.__MYCELIUM_E2E__.state())))
+    if (freezeStates.some(state =>
+      state.logs.some(line => line.includes('Libp2p session to ') && line.includes('falling back to WebRTC')))) {
+      throw new Error('Browser freeze recovery unexpectedly fell back to legacy WebRTC')
+    }
+    freezeResult = { frozenPeer: freezePeer, durationMs: freezeDurationMs, objectId: frozenObjectId, found: true }
+  }
+
   const outageMode = discoveryOutageDurationMs > 0
     ? 'discovery'
     : relayOutageDurationMs > 0
@@ -528,6 +585,7 @@ try {
     findResult,
     browserReloadRecovery: true,
     discoveryStartDelayMs,
+    freezeResult,
     soakDurationMs,
     soakIntervalMs,
     soakResults,

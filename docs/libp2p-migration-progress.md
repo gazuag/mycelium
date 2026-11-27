@@ -310,3 +310,10 @@ The binding-refresh coalescing path was also tightened: each pass now reads the 
 ## 2026-11-27 — Two-minute combined-helper outage soak
 
 Ran the full two-browser app integration with both isolated discovery and circuit-relay helpers stopped for 120 seconds. During the outage the runner alternated signed post delivery from browser A to B and B to A every ten seconds. All 12 posts were received and independently retrieved with FIND; both peer sessions remained connected throughout and neither app fell back to legacy WebRTC. The runner then restarted discovery on the same local database and the relay with the same persisted Peer ID, waited for both signalling connections and binding refreshes to recover, and completed another signed post/FIND exchange over the original peer sessions. The full run, including initial connection and browser reload recovery, passed in 136 seconds. No production service or VPS was used.
+
+
+## 2026-11-27 — Browser page suspension simulation
+
+Added an optional Chromium lifecycle-freeze phase to the two-browser app harness. It freezes one browser page through the DevTools `Page.setWebLifecycleState(frozen)` command for a configurable duration, resumes it, then verifies both original peer sessions are connected and that the resumed page can send a signed post which the other peer retrieves through FIND. The test also rejects any legacy WebRTC fallback.
+
+A 15-second freeze of browser A passed. A separate 60-second freeze of browser B passed as well; after each resume, the original sessions remained usable and the signed post/FIND exchange succeeded. The two tests completed with one runtime per browser and no legacy fallback. This is a useful desktop Chromium suspension approximation, but it does not reproduce mobile operating-system process suspension, radio sleep, or browser eviction.
