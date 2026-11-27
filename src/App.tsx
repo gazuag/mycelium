@@ -3854,9 +3854,6 @@ function App() {
       libp2pPeerConnectRef.current = connectPeer;
 
       refreshContacts = async () => {
-        const currentSocket = signallingSocketRef.current;
-        if (!currentSocket || currentSocket.readyState !== WebSocket.OPEN) return;
-        transport?.setSignallingSocket(currentSocket);
         if (refreshInFlight) {
           refreshPending = true;
           return;
@@ -3865,6 +3862,9 @@ function App() {
         try {
           do {
             refreshPending = false;
+            const currentSocket = signallingSocketRef.current;
+            if (!currentSocket || currentSocket.readyState !== WebSocket.OPEN) break;
+            transport?.setSignallingSocket(currentSocket);
             const knownFingerprints = dedupeContactsByFingerprint(contactsRef.current)
               .map((contact) => contact.fingerprint)
               .filter((fingerprint) => fingerprint !== identity.id && !blockedPeersRef.current.has(fingerprint));

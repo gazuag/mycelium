@@ -104,6 +104,8 @@ const relayOutageArg = process.argv.find(argument => argument.startsWith('--rela
 const relayOutageDurationMs = relayOutageArg ? Number(relayOutageArg.split('=')[1]) : 0
 const helperOutageArg = process.argv.find(argument => argument.startsWith('--helper-outage-duration-ms='))
 const helperOutageDurationMs = helperOutageArg ? Number(helperOutageArg.split('=')[1]) : 0
+const discoveryStartDelayArg = process.argv.find(argument => argument.startsWith('--discovery-start-delay-ms='))
+const discoveryStartDelayMs = discoveryStartDelayArg ? Number(discoveryStartDelayArg.split('=')[1]) : 0
 if (!Number.isInteger(reloadCycles) || reloadCycles < 1 || reloadCycles > 20) {
   throw new Error('--reload-cycles must be an integer between 1 and 20')
 }
@@ -127,6 +129,9 @@ if (!Number.isInteger(helperOutageDurationMs) || helperOutageDurationMs < 0 || h
 }
 if ([discoveryOutageDurationMs, relayOutageDurationMs, helperOutageDurationMs].filter(value => value > 0).length > 1) {
   throw new Error('Choose only one discovery, relay, or combined helper outage per run')
+}
+if (!Number.isInteger(discoveryStartDelayMs) || discoveryStartDelayMs < 0 || discoveryStartDelayMs > 60_000) {
+  throw new Error('--discovery-start-delay-ms must be an integer between 0 and 60000')
 }
 const temp = await mkdtemp(join(tmpdir(), 'mycelium-app-libp2p-'))
 const cert = join(temp, 'localhost-cert.pem')
@@ -168,7 +173,7 @@ try {
     return { child, multiaddr: line.slice('RELAY_DIAL_MULTIADDR='.length).trim() }
   }
 
-  discovery = await startDiscovery()
+  if (discoveryStartDelayMs === 0) discovery = await startDiscovery()
   const discoveryUrl = 'wss://localhost:' + signalPort
   const initialRelay = await startRelay()
   relay = initialRelay.child
@@ -194,6 +199,15 @@ try {
     page.on('pageerror', error => console.error(`[${label} page]`, error.message))
     await page.goto(`http://127.0.0.1:${webPort}/`, { waitUntil: 'domcontentloaded' })
     pages.push({ label, page })
+  }
+
+  if (discoveryStartDelayMs > 0) {
+    await Promise.all(pages.map(({ page }) => page.waitForFunction(() => {
+      const state = window.__MYCELIUM_E2E__?.state()
+      return state && (state.signallingStatus === 'error' || state.signallingStatus === 'closed')
+    }, { timeout: 30_000 })))
+    await new Promise(resolve => setTimeout(resolve, discoveryStartDelayMs))
+    discovery = await startDiscovery()
   }
 
   const [peerA, peerB] = await Promise.all([
@@ -513,6 +527,7 @@ try {
     objectId,
     findResult,
     browserReloadRecovery: true,
+    discoveryStartDelayMs,
     soakDurationMs,
     soakIntervalMs,
     soakResults,
