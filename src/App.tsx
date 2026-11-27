@@ -4009,7 +4009,7 @@ function App() {
         addLog(`Browser libp2p transport shutdown failed: ${error instanceof Error ? error.message : String(error)}`);
       });
     };
-  }, [identity, contactsLoaded]);
+  }, [identity?.id, contactsLoaded]);
 
   useEffect(() => {
     if (import.meta.env.VITE_LIBP2P_RUNTIME_ENABLED !== 'true' || signallingStatus !== 'connected') return;

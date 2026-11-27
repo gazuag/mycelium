@@ -110,6 +110,7 @@ const freezeDurationArg = process.argv.find(argument => argument.startsWith('--f
 const freezeDurationMs = freezeDurationArg ? Number(freezeDurationArg.split('=')[1]) : 0
 const freezePeerArg = process.argv.find(argument => argument.startsWith('--freeze-peer='))
 const freezePeer = freezePeerArg ? freezePeerArg.split('=')[1] : 'browser-a'
+const threePeer = process.argv.includes('--three-peer')
 if (!Number.isInteger(reloadCycles) || reloadCycles < 1 || reloadCycles > 20) {
   throw new Error('--reload-cycles must be an integer between 1 and 20')
 }
@@ -573,8 +574,102 @@ try {
     helpersRestored = true
   }
 
+  let threePeerResult = null
+  let peerC = null
+  if (threePeer) {
+    const thirdContext = await browser.newContext({ ignoreHTTPSErrors: true })
+    contexts.push(thirdContext)
+    const thirdPage = await thirdContext.newPage()
+    thirdPage.on('console', message => {
+      if (message.type() === 'error') console.error('[browser-c console]', message.text())
+    })
+    thirdPage.on('pageerror', error => console.error('[browser-c page]', error.message))
+    await thirdPage.goto('http://127.0.0.1:' + webPort + '/', { waitUntil: 'domcontentloaded' })
+    peerC = await waitForApp(thirdPage, 'browser-c')
+    if (peerC === peerA || peerC === peerB) {
+      throw new Error('The third browser unexpectedly shares a Mycelium identity')
+    }
+
+    await Promise.all([
+      thirdPage.waitForFunction(({ peerA, peerB }) => {
+        const contacts = window.__MYCELIUM_E2E__.state().contacts.map(contact => contact.peerId)
+        return contacts.includes(peerA) && contacts.includes(peerB)
+      }, { peerA, peerB }, { timeout: 60_000 }),
+      pages[0].page.waitForFunction(peer => window.__MYCELIUM_E2E__.state().contacts
+        .some(contact => contact.peerId === peer), peerC, { timeout: 60_000 }),
+      pages[1].page.waitForFunction(peer => window.__MYCELIUM_E2E__.state().contacts
+        .some(contact => contact.peerId === peer), peerC, { timeout: 60_000 })
+    ])
+
+    await Promise.all([
+      pages[0].page.waitForFunction(({ peerB, peerC }) => {
+        const connected = window.__MYCELIUM_E2E__.state().connectedPeers
+        return connected.includes(peerB) && connected.includes(peerC)
+      }, { peerB, peerC }, { timeout: 60_000 }),
+      pages[1].page.waitForFunction(({ peerA, peerC }) => {
+        const connected = window.__MYCELIUM_E2E__.state().connectedPeers
+        return connected.includes(peerA) && connected.includes(peerC)
+      }, { peerA, peerC }, { timeout: 60_000 }),
+      thirdPage.waitForFunction(({ peerA, peerB }) => {
+        const connected = window.__MYCELIUM_E2E__.state().connectedPeers
+        return connected.includes(peerA) && connected.includes(peerB)
+      }, { peerA, peerB }, { timeout: 60_000 })
+    ])
+
+    const threePeerContent = 'libp2p browser multi-peer fanout'
+    const threePeerObjectId = await pages[0].page.evaluate(value =>
+      window.__MYCELIUM_E2E__.createLocalTestPost(value), threePeerContent)
+    await Promise.all([
+      pages[0].page.evaluate(({ objectId, peerId }) =>
+        window.__MYCELIUM_E2E__.sendObject(objectId, peerId),
+      { objectId: threePeerObjectId, peerId: peerB }),
+      pages[0].page.evaluate(({ objectId, peerId }) =>
+        window.__MYCELIUM_E2E__.sendObject(objectId, peerId),
+      { objectId: threePeerObjectId, peerId: peerC })
+    ])
+    await Promise.all([
+      pages[1].page.waitForFunction(async content =>
+        (await window.__MYCELIUM_E2E__.objectIdForPost(content)) !== null,
+      threePeerContent, { timeout: 20_000 }),
+      thirdPage.waitForFunction(async content =>
+        (await window.__MYCELIUM_E2E__.objectIdForPost(content)) !== null,
+      threePeerContent, { timeout: 20_000 })
+    ])
+    const [findB, findC, stateA, stateB, stateC] = await Promise.all([
+      pages[1].page.evaluate(({ objectId, peerId }) =>
+        window.__MYCELIUM_E2E__.findObject(objectId, peerId),
+      { objectId: threePeerObjectId, peerId: peerA }),
+      thirdPage.evaluate(({ objectId, peerId }) =>
+        window.__MYCELIUM_E2E__.findObject(objectId, peerId),
+      { objectId: threePeerObjectId, peerId: peerA }),
+      pages[0].page.evaluate(() => window.__MYCELIUM_E2E__.state()),
+      pages[1].page.evaluate(() => window.__MYCELIUM_E2E__.state()),
+      thirdPage.evaluate(() => window.__MYCELIUM_E2E__.state())
+    ])
+    if (!findB.found || !findC.found) throw new Error('Three-peer fanout FIND failed on at least one recipient')
+    if ([stateA, stateB, stateC].some(state =>
+      state.logs.some(line => line.includes('Libp2p session to ') && line.includes('falling back to WebRTC')))) {
+      throw new Error('Three-peer app mesh unexpectedly fell back to legacy WebRTC')
+    }
+    const browserCRuntimeStarts = stateC.logs.filter(line =>
+      line.includes('Starting additive browser libp2p transport runtime')).length
+    if (browserCRuntimeStarts !== 1) {
+      throw new Error('The third browser did not start exactly one libp2p runtime: ' + browserCRuntimeStarts)
+    }
+    threePeerResult = {
+      peerC,
+      connectedPeerCounts: [stateA.connectedPeers.length, stateB.connectedPeers.length, stateC.connectedPeers.length],
+      objectId: threePeerObjectId,
+      foundByBrowserB: findB.found,
+      foundByBrowserC: findC.found,
+      browserCRuntimeStarts,
+      legacyFallback: false
+    }
+  }
+
   console.log('APP_LIBP2P_SMOKE_PASS ' + JSON.stringify({
-    peerA, peerB,
+    peerA, peerB, peerC,
+    threePeerResult,
     browserAConnectedPeers: finalA.connectedPeers,
     browserBConnectedPeers: finalB.connectedPeers,
     browserALibp2pSession: libp2pA,

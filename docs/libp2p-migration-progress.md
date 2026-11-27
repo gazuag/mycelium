@@ -317,3 +317,9 @@ Ran the full two-browser app integration with both isolated discovery and circui
 Added an optional Chromium lifecycle-freeze phase to the two-browser app harness. It freezes one browser page through the DevTools `Page.setWebLifecycleState(frozen)` command for a configurable duration, resumes it, then verifies both original peer sessions are connected and that the resumed page can send a signed post which the other peer retrieves through FIND. The test also rejects any legacy WebRTC fallback.
 
 A 15-second freeze of browser A passed. A separate 60-second freeze of browser B passed as well; after each resume, the original sessions remained usable and the signed post/FIND exchange succeeded. The two tests completed with one runtime per browser and no legacy fallback. This is a useful desktop Chromium suspension approximation, but it does not reproduce mobile operating-system process suspension, radio sleep, or browser eviction.
+
+## 2026-11-27 — Three-browser full-app mesh and fanout
+
+Extended the browser app harness with an optional third isolated Chromium app instance. The test starts browser C after the original A/B connection and reload-recovery sequence, waits until all three apps know each other, and then requires every browser to have direct authenticated libp2p application sessions with both of the other peers. Browser A creates one signed post and sends it concurrently to B and C; both recipients must receive it and independently retrieve it through FIND from A. The test rejects any legacy WebRTC fallback and confirms the new browser starts exactly one libp2p runtime.
+
+The three-browser run passed: connected-peer counts were `[2, 2, 2]`, both recipients found the same signed object, and no legacy fallback occurred. This exercises the full app's multi-session map and concurrent sends to two peers, beyond the earlier browser-to-Python multi-hop topology test. All three browser contexts used isolated local discovery and relay services.
