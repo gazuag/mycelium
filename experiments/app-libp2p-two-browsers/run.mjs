@@ -651,6 +651,58 @@ try {
       state.logs.some(line => line.includes('Libp2p session to ') && line.includes('falling back to WebRTC')))) {
       throw new Error('Three-peer app mesh unexpectedly fell back to legacy WebRTC')
     }
+    await thirdPage.evaluate(peerId => window.__MYCELIUM_E2E__.disconnectPeer(peerId), peerA)
+    await Promise.all([
+      pages[0].page.waitForFunction(peerId =>
+        !window.__MYCELIUM_E2E__.state().connectedPeers.includes(peerId),
+      peerC, { timeout: 20_000 }),
+      thirdPage.waitForFunction(peerId =>
+        !window.__MYCELIUM_E2E__.state().connectedPeers.includes(peerId),
+      peerA, { timeout: 20_000 }),
+      pages[0].page.waitForFunction(peerId =>
+        window.__MYCELIUM_E2E__.state().connectedPeers.includes(peerId),
+      peerB, { timeout: 20_000 }),
+      pages[1].page.waitForFunction(({ peerA, peerC }) => {
+        const connected = window.__MYCELIUM_E2E__.state().connectedPeers
+        return connected.includes(peerA) && connected.includes(peerC)
+      }, { peerA, peerC }, { timeout: 20_000 }),
+      thirdPage.waitForFunction(peerId =>
+        window.__MYCELIUM_E2E__.state().connectedPeers.includes(peerId),
+      peerB, { timeout: 20_000 })
+    ])
+
+    await thirdPage.evaluate(peerId => window.__MYCELIUM_E2E__.connectPeer(peerId), peerA)
+    await Promise.all([
+      pages[0].page.waitForFunction(peerId =>
+        window.__MYCELIUM_E2E__.state().connectedPeers.includes(peerId),
+      peerC, { timeout: 45_000 }),
+      thirdPage.waitForFunction(peerId =>
+        window.__MYCELIUM_E2E__.state().connectedPeers.includes(peerId),
+      peerA, { timeout: 45_000 })
+    ])
+    const churnContent = 'libp2p three-peer session recovery after one peer disconnect'
+    const churnObjectId = await thirdPage.evaluate(value =>
+      window.__MYCELIUM_E2E__.createLocalTestPost(value), churnContent)
+    await thirdPage.evaluate(({ objectId, peerId }) =>
+      window.__MYCELIUM_E2E__.sendObject(objectId, peerId),
+    { objectId: churnObjectId, peerId: peerA })
+    await pages[0].page.waitForFunction(async content =>
+      (await window.__MYCELIUM_E2E__.objectIdForPost(content)) !== null,
+    churnContent, { timeout: 20_000 })
+    const churnFind = await pages[0].page.evaluate(({ objectId, peerId }) =>
+      window.__MYCELIUM_E2E__.findObject(objectId, peerId),
+    { objectId: churnObjectId, peerId: peerC })
+    if (!churnFind.found) throw new Error('Three-peer session recovery FIND failed after reconnect')
+    const peerChurnStates = await Promise.all([
+      pages[0].page.evaluate(() => window.__MYCELIUM_E2E__.state()),
+      pages[1].page.evaluate(() => window.__MYCELIUM_E2E__.state()),
+      thirdPage.evaluate(() => window.__MYCELIUM_E2E__.state())
+    ])
+    if (peerChurnStates.some(state =>
+      state.logs.some(line => line.includes('Libp2p session to ') && line.includes('falling back to WebRTC')))) {
+      throw new Error('Three-peer session churn unexpectedly fell back to legacy WebRTC')
+    }
+
     const browserCRuntimeStarts = stateC.logs.filter(line =>
       line.includes('Starting additive browser libp2p transport runtime')).length
     if (browserCRuntimeStarts !== 1) {
@@ -663,6 +715,9 @@ try {
       foundByBrowserB: findB.found,
       foundByBrowserC: findC.found,
       browserCRuntimeStarts,
+      disconnectedPeer: peerA,
+      reconnectedPeer: peerA,
+      postDisconnectFind: churnFind.found,
       legacyFallback: false
     }
   }
