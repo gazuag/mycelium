@@ -98,6 +98,44 @@ own persistent identity and SQLite store; it does not use a browser identity
 or create social objects. See [`mycelium-peer/README.md`](./mycelium-peer/README.md)
 for installation, VPS configuration, and tests.
 
+### Experimental browser libp2p application transport
+
+The browser libp2p runtime is opt-in and remains disabled by default. When
+`VITE_LIBP2P_RUNTIME_ENABLED=true`, the app prefers libp2p for contacts with a
+verified signed transport binding and falls back to the existing WebRTC path
+if a libp2p session cannot be established. The existing Mycelium packet,
+identity-authentication, object, FIND, and replication layers are reused.
+
+Set `VITE_LIBP2P_RELAY_MULTIADDR` to a secure WSS Circuit Relay v2 multiaddr
+when testing browser-to-browser discovery and connection setup. The relay is
+not an application-data relay: Mycelium sessions are accepted only after the
+connection upgrades to direct WebRTC with no relay limits. Set
+`VITE_SIGNAL_SERVER_URL` to use an isolated discovery/signalling endpoint.
+
+For a repeatable full-app test, install the discovery-server Python
+dependencies and run:
+
+```bash
+python3 -m venv mycelium-server/.venv
+mycelium-server/.venv/bin/python -m pip install -r mycelium-server/requirements.txt
+nvm use
+npm run test:libp2p-app
+```
+
+If using another Python environment, set `MYCELIUM_SERVER_PYTHON` to its
+interpreter path before running the test.
+
+This launches two independent browser contexts running the actual Mycelium
+app, a temporary local TLS discovery server, and a temporary local Circuit
+Relay v2 helper. It verifies signed binding publication/discovery, direct
+libp2p application sessions, signed post delivery, and FIND retrieval. It does
+not contact production discovery, the VPS, or the deployed relay. To open the
+two app instances visibly instead of headlessly, run
+`npm run test:libp2p-app -- --headed`; press Enter in the terminal to close the
+browsers and stop the temporary services. The test-only loopback-permissive
+libp2p node factory is enabled only in Vite development mode with the E2E test
+API flag and is never included in production runtime selection.
+
 ## Testing with two browser windows or devices
 
 1. Open the app in two browser windows or two devices.
@@ -176,8 +214,10 @@ evidence category to avoid summing correlated object and FIND evidence.
 
 ## Server configuration
 
-- The frontend defaults to `wss://discover.unfilter.ing:8443` for all server communication (signalling and discovery).
-- Although the runtime supports a `globalThis.VITE_SIGNAL_SERVER_URL` override, Vite does not automatically expose a `VITE_SIGNAL_SERVER_URL` environment variable as that global. Setting it in a Vite `.env` file alone therefore does not override the server URL.
+- The frontend defaults to `wss://discover.unfilter.ing:8443` for signalling and discovery.
+- Set `VITE_SIGNAL_SERVER_URL` in the local Vite environment to override the signalling/discovery WebSocket. Vite injects this value into `globalThis.VITE_SIGNAL_SERVER_URL`; if unset, the frontend uses `wss://discover.unfilter.ing:8443`. Use a separate local discovery database and endpoint for isolated network testing.
+- `VITE_LIBP2P_RUNTIME_ENABLED` defaults to `false`. Keep it disabled unless deliberately testing the experimental transport.
+- `VITE_LIBP2P_RELAY_MULTIADDR` is an optional secure WSS Circuit Relay v2 multiaddr used for browser connection setup. The app validates it and still rejects application sessions that are not direct WebRTC connections.
 
 ### Optional Web Push sender
 
@@ -214,12 +254,13 @@ is documented in [`docs/network-protocol.md`](docs/network-protocol.md).
 
 ## What travels directly between peers
 
-- All chat text via the WebRTC `RTCDataChannel`.
-- After the connection is established, no chat content is sent through the signalling server.
+- Mycelium application packets use the existing object and packet handlers, carried either by the legacy WebRTC `RTCDataChannel` or by the opt-in libp2p WebRTC stream.
+- A Circuit Relay v2 helper may assist browser connection setup, but application sessions require a direct, unlimited WebRTC connection. The relay does not carry Mycelium application payloads.
+- After a peer connection is established, application content is not sent through the signalling server.
 
 ## Notes
 
-- Private keys remain on the device and are never sent to the server. The server cannot distinguish client implementations from their fingerprint-only registration, so browser-to-Python negotiation remains unavailable until the bot adopts encrypted envelopes.
+- Mycelium P-256 private keys remain on the device and are never sent to the server. The optional libp2p path uses a separate Ed25519 transport identity, authorized by a signed binding under the existing P-256 identity. Browser/Python libp2p sessions are supported by the optional adapters; the legacy WebRTC signalling path retains its existing compatibility limitations.
 
 # Mycelium Protocol (MYP) v1 Draft
 

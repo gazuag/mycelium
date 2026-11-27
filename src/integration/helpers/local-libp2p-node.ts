@@ -1,4 +1,4 @@
-import type { Ed25519PrivateKey } from '@libp2p/interface';
+import type { PrivateKey } from '@libp2p/interface';
 import { circuitRelayTransport } from '@libp2p/circuit-relay-v2';
 import { identify } from '@libp2p/identify';
 import { noise } from '@libp2p/noise';
@@ -7,7 +7,7 @@ import { webSockets } from '@libp2p/websockets';
 import { yamux } from '@libp2p/yamux';
 import { createLibp2p } from 'libp2p';
 
-export async function createLocalBrowserLibp2pNode(privateKey: Ed25519PrivateKey) {
+export async function createLocalBrowserLibp2pNode(privateKey: PrivateKey) {
   return createLibp2p({
     privateKey,
     addresses: { listen: ['/p2p-circuit', '/webrtc'] },

@@ -16,7 +16,8 @@
     "preview": "vite preview",
     "deploy": "npx wrangler deploy",
     "deploy:preview": "npx wrangler preview",
-    "setup-hooks": "git config core.hooksPath .githooks"
+    "setup-hooks": "git config core.hooksPath .githooks",
+    "test:libp2p-app": "node experiments/app-libp2p-two-browsers/run.mjs"
   },
   "dependencies": {
     "@libp2p/circuit-relay-v2": "4.2.18",

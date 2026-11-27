@@ -9,7 +9,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { exportPrivateKey, exportPublicKey, generateIdentityKeyPair } from '../crypto/identity';
 import { signTransportBinding, transportBindingFingerprint } from '../crypto/transport-binding';
 import type { PeerConnectionManager } from './webrtc';
-import { BrowserLibp2pPeerSessionAdapter } from './libp2p-peer-session';
+import { BrowserLibp2pPeerSessionAdapter, hasActiveTransportBindingAddress } from './libp2p-peer-session';
 
 Object.defineProperty(globalThis, 'crypto', { value: webcrypto, configurable: true });
 
@@ -92,6 +92,42 @@ async function createFixture(localPeerIdOverride = '0000-local-peer') {
     getIncomingHandler: () => incomingHandler
   };
 }
+
+describe('transport binding lease validity', () => {
+  it('accepts a current, non-revoked binding with an unexpired multiaddr lease', async () => {
+    const fixture = await createFixture();
+    expect(hasActiveTransportBindingAddress(fixture.record)).toBe(true);
+  });
+
+  it('rejects a revoked binding even when its address lease has not expired', async () => {
+    const fixture = await createFixture();
+    const revoked = {
+      ...fixture.record,
+      binding: { ...fixture.record.binding, revoked: true }
+    };
+    expect(hasActiveTransportBindingAddress(revoked)).toBe(false);
+  });
+
+  it('rejects an expired binding and an expired address lease', async () => {
+    const fixture = await createFixture();
+    const expiredBinding = {
+      ...fixture.record,
+      binding: { ...fixture.record.binding, expires_at: '2000-01-01T00:00:00Z' }
+    };
+    const expiredLease = {
+      ...fixture.record,
+      binding: {
+        ...fixture.record.binding,
+        address_leases: fixture.record.binding.address_leases.map((lease) => ({
+          ...lease,
+          expires_at: '2000-01-01T00:00:00Z'
+        }))
+      }
+    };
+    expect(hasActiveTransportBindingAddress(expiredBinding)).toBe(false);
+    expect(hasActiveTransportBindingAddress(expiredLease)).toBe(false);
+  });
+});
 
 describe('BrowserLibp2pPeerSessionAdapter', () => {
   it('opens only a verified direct WebRTC stream and attaches it using the Mycelium fingerprint', async () => {

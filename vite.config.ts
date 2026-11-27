@@ -37,14 +37,20 @@ function cloudflareSecurityHeaders(): Plugin {
   };
 }
 
-export default defineConfig({
-  plugins: [react(), usernameVocabularyPlugin(), cloudflareSecurityHeaders()],
-  optimizeDeps: {
-    include: ['qrcode']
-  },
-  server: {
-    host: 'localhost',
-    port: 8080,
-    strictPort: true
-  }
+export default defineConfig(({ mode }) => {
+  const env = { ...loadEnv(mode, process.cwd(), ''), ...process.env };
+  return {
+    define: {
+      'globalThis.VITE_SIGNAL_SERVER_URL': JSON.stringify(env.VITE_SIGNAL_SERVER_URL ?? '')
+    },
+    plugins: [react(), usernameVocabularyPlugin(), cloudflareSecurityHeaders()],
+    optimizeDeps: {
+      include: ['qrcode']
+    },
+    server: {
+      host: 'localhost',
+      port: 8080,
+      strictPort: true
+    }
+  };
 });

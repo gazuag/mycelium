@@ -77,6 +77,20 @@ function isPublicWebRtcDirectAddress(value: string): boolean {
   }
 }
 
+export function hasActiveTransportBindingAddress(record: SignedTransportBinding, now = Date.now()): boolean {
+  const bindingExpiry = Date.parse(record.binding.expires_at);
+  return record.binding.revoked !== true
+    && Number.isFinite(bindingExpiry)
+    && bindingExpiry > now
+    && record.binding.address_leases.some((lease) => {
+      const expiry = Date.parse(lease.expires_at);
+      return lease.type === 'multiaddr'
+        && typeof lease.address === 'string'
+        && Number.isFinite(expiry)
+        && expiry > now;
+    });
+}
+
 function selectBindingAddress(
   record: SignedTransportBinding,
   expectedFingerprint: string,
@@ -92,13 +106,16 @@ function selectBindingAddress(
   if (record.binding.revoked) {
     throw new Error('Transport binding has been revoked');
   }
+  const now = Date.now();
+  if (!hasActiveTransportBindingAddress(record, now)) {
+    throw new Error('Transport binding has no active, unexpired address lease');
+  }
   if (record.binding.transport_key_type !== 'libp2p-ed25519') {
     throw new Error('Transport binding uses an unsupported transport key type');
   }
 
   const peerId = record.binding.peer_id;
   const relayPrefix = parseSecureRelayAddress(relayMultiaddr).address.toString() + '/p2p-circuit/webrtc/';
-  const now = Date.now();
   const activeLeases = record.binding.address_leases
     .filter((candidate) => candidate.type === 'multiaddr'
       && typeof candidate.address === 'string'

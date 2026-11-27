@@ -1,0 +1,231 @@
+import { spawn, execFileSync } from 'node:child_process'
+import { once } from 'node:events'
+import { createServer } from 'node:net'
+import { mkdtemp, rm } from 'node:fs/promises'
+import { existsSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { dirname, join, resolve } from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { chromium } from 'playwright'
+
+const root = resolve(dirname(fileURLToPath(import.meta.url)), '../..')
+const localServerPython = join(root, 'mycelium-server/.venv/bin/python')
+const serverPython = process.env.MYCELIUM_SERVER_PYTHON ?? (existsSync(localServerPython) ? localServerPython : 'python3')
+const serverScript = join(root, 'mycelium-server/server.py')
+const vite = join(root, 'node_modules/.bin/vite')
+const relayScript = join(root, 'services/libp2p-relay/server.mjs')
+
+async function freePort() {
+  const server = createServer()
+  await new Promise((resolveListen, reject) => {
+    server.once('error', reject)
+    server.listen(0, '127.0.0.1', resolveListen)
+  })
+  const port = server.address().port
+  await new Promise((resolveClose, reject) => server.close(error => error ? reject(error) : resolveClose()))
+  return port
+}
+
+function attachLines(child, label) {
+  child.lines = []
+  const pending = new Map()
+  for (const stream of [child.stdout, child.stderr]) {
+    if (!stream) continue
+    pending.set(stream, '')
+    stream.setEncoding('utf8')
+    stream.on('data', chunk => {
+      const lines = (pending.get(stream) + chunk).split(/\r?\n/)
+      pending.set(stream, lines.pop() ?? '')
+      for (const line of lines) {
+        child.lines.push(line)
+        child.emit('line', line)
+        if (line.trim()) console.log(`[${label}] ${line}`)
+      }
+    })
+  }
+}
+
+function waitLine(child, matcher, timeoutMs, label) {
+  const existing = child.lines.find(matcher)
+  if (existing !== undefined) return Promise.resolve(existing)
+  if (child.exitCode !== null || child.signalCode !== null) {
+    return Promise.reject(new Error(`${label} exited; output: ${child.lines.join('\n')}`))
+  }
+  return new Promise((resolvePromise, reject) => {
+    const timer = setTimeout(() => {
+      child.off('line', onLine)
+      reject(new Error(`Timed out waiting for ${label}; output: ${child.lines.join('\n')}`))
+    }, timeoutMs)
+    const onLine = line => {
+      if (!matcher(line)) return
+      clearTimeout(timer)
+      child.off('line', onLine)
+      resolvePromise(line)
+    }
+    child.on('line', onLine)
+    child.once('exit', code => {
+      clearTimeout(timer)
+      child.off('line', onLine)
+      reject(new Error(`${label} exited with code ${code}; output: ${child.lines.join('\n')}`))
+    })
+  })
+}
+
+async function stop(child) {
+  if (!child || child.exitCode !== null || child.signalCode !== null) return
+  child.kill('SIGTERM')
+  await Promise.race([once(child, 'exit'), new Promise(resolvePromise => setTimeout(resolvePromise, 5000))])
+  if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL')
+}
+
+async function waitForApp(page, label) {
+  await page.waitForFunction(() => typeof window.__MYCELIUM_E2E__?.state === 'function', null, { timeout: 30_000 })
+  await page.waitForFunction(() => {
+    const state = window.__MYCELIUM_E2E__?.state()
+    return Boolean(state?.identityId) && state.signallingStatus === 'connected'
+  }, null, { timeout: 45_000 })
+  const state = await page.evaluate(() => window.__MYCELIUM_E2E__.state())
+  console.log(`${label} app ready: ${state.identityId}`)
+  return state.identityId
+}
+
+const headed = process.argv.includes('--headed')
+const temp = await mkdtemp(join(tmpdir(), 'mycelium-app-libp2p-'))
+const cert = join(temp, 'localhost-cert.pem')
+const key = join(temp, 'localhost-key.pem')
+const database = join(temp, 'discovery.sqlite3')
+const signalPort = await freePort()
+const relayPort = await freePort()
+const webPort = await freePort()
+execFileSync('openssl', ['req', '-x509', '-newkey', 'rsa:2048', '-nodes',
+  '-keyout', key, '-out', cert, '-days', '1', '-subj', '/CN=localhost',
+  '-addext', 'subjectAltName=DNS:localhost,IP:127.0.0.1'], { stdio: 'ignore' })
+
+let discovery, relay, web, browser
+const contexts = []
+try {
+  discovery = spawn(serverPython, [serverScript], {
+    cwd: join(root, 'mycelium-server'),
+    env: { ...process.env, PYTHONUNBUFFERED: '1', MYCELIUM_LOG_LEVEL: 'INFO',
+      SIGNAL_HOST: '127.0.0.1', SIGNAL_PORT: String(signalPort),
+      TLS_CERT_PATH: cert, TLS_KEY_PATH: key, DISCOVERY_DB_PATH: database,
+      TRANSPORT_BINDING_NAMESPACE: 'mycelium:mainnet' },
+    stdio: ['ignore', 'pipe', 'pipe']
+  })
+  attachLines(discovery, 'discovery')
+  await waitLine(discovery, line => line.includes('Secure server started on wss://'), 20_000, 'isolated discovery server')
+  const discoveryUrl = `wss://localhost:${signalPort}`
+
+  relay = spawn(process.execPath, [relayScript], {
+    cwd: join(root, 'services/libp2p-relay'),
+    env: { ...process.env, RELAY_BIND_HOST: '127.0.0.1', RELAY_PORT: String(relayPort),
+      RELAY_PUBLIC_HOST: 'localhost', RELAY_TLS_CERT: cert, RELAY_TLS_KEY: key,
+      RELAY_IDENTITY_KEY_PATH: join(temp, 'relay-identity.key') },
+    stdio: ['ignore', 'pipe', 'pipe']
+  })
+  attachLines(relay, 'relay')
+  const relayLine = await waitLine(relay, line => line.startsWith('RELAY_DIAL_MULTIADDR='), 30_000, 'local WSS Circuit Relay v2')
+  const relayMultiaddr = relayLine.slice('RELAY_DIAL_MULTIADDR='.length).trim()
+
+  web = spawn(vite, ['--host', '127.0.0.1', '--port', String(webPort), '--strictPort'], {
+    cwd: root,
+    env: { ...process.env, PATH: `${dirname(process.execPath)}:${process.env.PATH ?? ''}`, VITE_SIGNAL_SERVER_URL: discoveryUrl,
+      VITE_LIBP2P_RELAY_MULTIADDR: relayMultiaddr,
+      VITE_LIBP2P_RUNTIME_ENABLED: 'true', VITE_E2E_TEST_API: 'true' },
+    stdio: ['ignore', 'pipe', 'inherit']
+  })
+  attachLines(web, 'vite')
+  await waitLine(web, line => line.includes(`http://127.0.0.1:${webPort}/`), 20_000, 'Vite dev server')
+
+  browser = await chromium.launch({ headless: !headed, args: ['--no-sandbox', '--ignore-certificate-errors'] })
+  const pages = []
+  for (const label of ['browser-a', 'browser-b']) {
+    const context = await browser.newContext({ ignoreHTTPSErrors: true })
+    contexts.push(context)
+    const page = await context.newPage()
+    page.on('console', message => { if (message.type() === 'error') console.error(`[${label} console]`, message.text()) })
+    page.on('pageerror', error => console.error(`[${label} page]`, error.message))
+    await page.goto(`http://127.0.0.1:${webPort}/`, { waitUntil: 'domcontentloaded' })
+    pages.push({ label, page })
+  }
+
+  const [peerA, peerB] = await Promise.all([
+    waitForApp(pages[0].page, pages[0].label),
+    waitForApp(pages[1].page, pages[1].label)
+  ])
+  if (peerA === peerB) throw new Error('The two browser contexts unexpectedly share a Mycelium identity')
+
+  await Promise.all([
+    pages[0].page.waitForFunction(peer => window.__MYCELIUM_E2E__.state().contacts.some(contact => contact.peerId === peer), peerB, { timeout: 30_000 }),
+    pages[1].page.waitForFunction(peer => window.__MYCELIUM_E2E__.state().contacts.some(contact => contact.peerId === peer), peerA, { timeout: 30_000 })
+  ])
+
+  await Promise.all(pages.map(({ page }) => page.waitForFunction(() =>
+    window.__MYCELIUM_E2E__.state().logs.some(line => line.includes('binding published')),
+  null, { timeout: 60_000 })))
+
+  await Promise.all(pages.map(({ page }, index) => page.waitForFunction((peerId) => {
+    const state = window.__MYCELIUM_E2E__.state()
+    return state.connectedPeers.includes(peerId)
+      && state.logs.some(line => line.includes('Established libp2p application session')
+        || line.includes('Accepted verified libp2p transport session'))
+  }, index === 0 ? peerB : peerA, { timeout: 90_000 })))
+
+  const finalA = await pages[0].page.evaluate(() => window.__MYCELIUM_E2E__.state())
+  const finalB = await pages[1].page.evaluate(() => window.__MYCELIUM_E2E__.state())
+  const libp2pA = finalA.logs.some(line => line.includes('Established libp2p application session') || line.includes('Accepted verified libp2p transport session'))
+  const libp2pB = finalB.logs.some(line => line.includes('Established libp2p application session') || line.includes('Accepted verified libp2p transport session'))
+  const runtimeStartsA = finalA.logs.filter(line => line.includes('Starting additive browser libp2p transport runtime')).length
+  const runtimeStartsB = finalB.logs.filter(line => line.includes('Starting additive browser libp2p transport runtime')).length
+  const legacyFallbackA = finalA.logs.some(line => line.includes('Libp2p session to ') && line.includes('falling back to WebRTC'))
+  const legacyFallbackB = finalB.logs.some(line => line.includes('Libp2p session to ') && line.includes('falling back to WebRTC'))
+  if (!libp2pA || !libp2pB) throw new Error('The app did not establish the expected libp2p application sessions')
+  if (runtimeStartsA !== 1 || runtimeStartsB !== 1) throw new Error('Adding a contact restarted the libp2p node instead of refreshing bindings in place')
+  if (legacyFallbackA || legacyFallbackB) throw new Error('The app unexpectedly fell back to legacy WebRTC during the libp2p smoke test')
+
+  const objectId = await pages[0].page.evaluate(() => window.__MYCELIUM_E2E__.createLocalTestPost('local app libp2p transport smoke test'))
+  await pages[0].page.evaluate(({ objectId, peerId }) => window.__MYCELIUM_E2E__.sendObject(objectId, peerId), { objectId, peerId: peerB })
+  await pages[1].page.waitForFunction(async (content) => (
+    await window.__MYCELIUM_E2E__.objectIdForPost(content)
+  ) !== null, 'local app libp2p transport smoke test', { timeout: 20_000 })
+  const findResult = await pages[1].page.evaluate(({ objectId, peerId }) => window.__MYCELIUM_E2E__.findObject(objectId, peerId), { objectId, peerId: peerA })
+  if (!findResult.found) throw new Error('The remote browser could not FIND the post sent over the libp2p app session')
+
+  console.log('APP_LIBP2P_SMOKE_PASS ' + JSON.stringify({
+    peerA, peerB,
+    browserAConnectedPeers: finalA.connectedPeers,
+    browserBConnectedPeers: finalB.connectedPeers,
+    browserALibp2pSession: libp2pA,
+    browserBLibp2pSession: libp2pB,
+    runtimeStarts: [runtimeStartsA, runtimeStartsB],
+    legacyFallback: [legacyFallbackA, legacyFallbackB],
+    objectId,
+    findResult,
+    isolatedDiscovery: true,
+    isolatedRelay: true,
+    productionServicesUsed: false
+  }))
+  if (headed) {
+    console.log('The two live Mycelium app windows are open. Press Enter here to close them and stop the isolated services.')
+    process.stdin.resume()
+    await once(process.stdin, 'data')
+  }
+} catch (error) {
+  for (const [index, context] of contexts.entries()) {
+    try {
+      const pages = context.pages()
+      for (const page of pages) {
+        const state = await page.evaluate(() => window.__MYCELIUM_E2E__?.state?.()).catch(() => null)
+        if (state?.logs) console.error(`Browser ${index + 1} final logs:\n${state.logs.slice(-120).join('\n')}`)
+      }
+    } catch {}
+  }
+  throw error
+} finally {
+  for (const context of contexts) await context.close().catch(() => {})
+  await browser?.close().catch(() => {})
+  await stop(web)
+  await stop(relay)
+  await stop(discovery)
+  await rm(temp, { recursive: true, force: true })
+}
