@@ -90,6 +90,11 @@ async function waitForApp(page, label) {
 }
 
 const headed = process.argv.includes('--headed')
+const reloadCyclesArg = process.argv.find(argument => argument.startsWith('--reload-cycles='))
+const reloadCycles = reloadCyclesArg ? Number(reloadCyclesArg.split('=')[1]) : 1
+if (!Number.isInteger(reloadCycles) || reloadCycles < 1 || reloadCycles > 20) {
+  throw new Error('--reload-cycles must be an integer between 1 and 20')
+}
 const temp = await mkdtemp(join(tmpdir(), 'mycelium-app-libp2p-'))
 const cert = join(temp, 'localhost-cert.pem')
 const key = join(temp, 'localhost-key.pem')
@@ -191,39 +196,100 @@ try {
   const findResult = await pages[1].page.evaluate(({ objectId, peerId }) => window.__MYCELIUM_E2E__.findObject(objectId, peerId), { objectId, peerId: peerA })
   if (!findResult.found) throw new Error('The remote browser could not FIND the post sent over the libp2p app session')
 
-  const transportPeerIdBeforeReload = finalA.logs
-    .find(line => line.includes('Browser libp2p transport ready and binding published for '))
-    ?.split('Browser libp2p transport ready and binding published for ')[1]
-  if (!transportPeerIdBeforeReload) throw new Error('Could not determine browser A transport Peer ID before reload')
-  const disconnectObserved = pages[1].page.waitForFunction(peerId =>
-    !window.__MYCELIUM_E2E__.state().connectedPeers.includes(peerId), peerA, { timeout: 30_000 })
-  await pages[0].page.reload({ waitUntil: 'domcontentloaded' })
-  const peerAAfterReload = await waitForApp(pages[0].page, 'browser-a-reloaded')
-  if (peerAAfterReload !== peerA) throw new Error('Browser A Mycelium identity changed after reload')
-  await pages[0].page.waitForFunction(() => window.__MYCELIUM_E2E__.state().logs.some(line => line.includes('binding published')), null, { timeout: 60_000 })
-  const stateAAfterReload = await pages[0].page.evaluate(() => window.__MYCELIUM_E2E__.state())
-  const transportPeerIdAfterReload = stateAAfterReload.logs
-    .find(line => line.includes('Browser libp2p transport ready and binding published for '))
-    ?.split('Browser libp2p transport ready and binding published for ')[1]
-  if (transportPeerIdAfterReload !== transportPeerIdBeforeReload) {
-    throw new Error('Browser A libp2p transport identity did not persist across reload')
+  const transportPeerIds = [finalA, finalB].map(state => {
+    const prefix = 'Browser libp2p transport ready and binding published for '
+    return state.logs.find(line => line.includes(prefix))?.split(prefix)[1]
+  })
+  if (transportPeerIds.some(peerId => !peerId)) {
+    throw new Error('Could not determine both browser transport Peer IDs before reload')
   }
-  await disconnectObserved
-  await Promise.all([
-    pages[0].page.waitForFunction(peerId => window.__MYCELIUM_E2E__.state().connectedPeers.includes(peerId), peerB, { timeout: 30_000 }),
-    pages[1].page.waitForFunction(peerId => window.__MYCELIUM_E2E__.state().connectedPeers.includes(peerId), peerA, { timeout: 30_000 })
-  ])
-  const [reconnectedA, reconnectedB] = await Promise.all(pages.map(({ page }) => page.evaluate(() => window.__MYCELIUM_E2E__.state())))
+
+  const reloadResults = []
+  for (let cycle = 0; cycle < reloadCycles; cycle += 1) {
+    const targetIndex = cycle % 2
+    const remoteIndex = 1 - targetIndex
+    const targetPeerId = targetIndex === 0 ? peerA : peerB
+    const remotePeerId = remoteIndex === 0 ? peerA : peerB
+    const targetLabel = targetIndex === 0 ? 'browser-a' : 'browser-b'
+    const targetPage = pages[targetIndex].page
+    const remotePage = pages[remoteIndex].page
+
+    const disconnectObserved = remotePage.waitForFunction(peerId =>
+      !window.__MYCELIUM_E2E__.state().connectedPeers.includes(peerId),
+    targetPeerId, { timeout: 30_000 })
+
+    await targetPage.reload({ waitUntil: 'domcontentloaded' })
+    const identityAfterReload = await waitForApp(targetPage, `${targetLabel}-reloaded-${cycle + 1}`)
+    if (identityAfterReload !== targetPeerId) {
+      throw new Error(`${targetLabel} Mycelium identity changed after reload cycle ${cycle + 1}`)
+    }
+
+    await targetPage.waitForFunction(() =>
+      window.__MYCELIUM_E2E__.state().logs.some(line => line.includes('binding published')),
+    null, { timeout: 60_000 })
+    const stateAfterReload = await targetPage.evaluate(() => window.__MYCELIUM_E2E__.state())
+    const prefix = 'Browser libp2p transport ready and binding published for '
+    const transportPeerIdAfterReload = stateAfterReload.logs
+      .find(line => line.includes(prefix))
+      ?.split(prefix)[1]
+    if (transportPeerIdAfterReload !== transportPeerIds[targetIndex]) {
+      throw new Error(`${targetLabel} transport Peer ID changed after reload cycle ${cycle + 1}`)
+    }
+
+    await disconnectObserved
+    await Promise.all([
+      targetPage.waitForFunction(peerId =>
+        window.__MYCELIUM_E2E__.state().connectedPeers.includes(peerId),
+      remotePeerId, { timeout: 30_000 }),
+      remotePage.waitForFunction(peerId =>
+        window.__MYCELIUM_E2E__.state().connectedPeers.includes(peerId),
+      targetPeerId, { timeout: 30_000 })
+    ])
+
+    const [currentA, currentB] = await Promise.all(pages.map(({ page }) =>
+      page.evaluate(() => window.__MYCELIUM_E2E__.state())))
+    const fallback = [currentA, currentB].some(state =>
+      state.logs.some(line => line.includes('Libp2p session to ') && line.includes('falling back to WebRTC')))
+    if (fallback) throw new Error(`Browser reload cycle ${cycle + 1} fell back to legacy WebRTC`)
+
+    const runtimeStarts = stateAfterReload.logs.filter(line =>
+      line.includes('Starting additive browser libp2p transport runtime')).length
+    if (runtimeStarts !== 1) {
+      throw new Error(`${targetLabel} started its libp2p runtime ${runtimeStarts} times after reload cycle ${cycle + 1}`)
+    }
+
+    const content = `libp2p session recovered after browser reload cycle ${cycle + 1}`
+    const postObjectId = await targetPage.evaluate(value =>
+      window.__MYCELIUM_E2E__.createLocalTestPost(value), content)
+    await targetPage.evaluate(({ objectId, peerId }) =>
+      window.__MYCELIUM_E2E__.sendObject(objectId, peerId),
+    { objectId: postObjectId, peerId: remotePeerId })
+    await remotePage.waitForFunction(async value =>
+      (await window.__MYCELIUM_E2E__.objectIdForPost(value)) !== null,
+    content, { timeout: 30_000 })
+    const cycleFind = await remotePage.evaluate(({ objectId, peerId }) =>
+      window.__MYCELIUM_E2E__.findObject(objectId, peerId),
+    { objectId: postObjectId, peerId: targetPeerId })
+    if (!cycleFind.found) {
+      throw new Error(`Remote browser could not FIND the post from reload cycle ${cycle + 1}`)
+    }
+
+    reloadResults.push({
+      cycle: cycle + 1,
+      reloadedPeer: targetLabel,
+      identityStable: true,
+      transportPeerIdStable: true,
+      runtimeStarts,
+      legacyFallback: false,
+      postObjectId
+    })
+  }
+
+  const [reconnectedA, reconnectedB] = await Promise.all(pages.map(({ page }) =>
+    page.evaluate(() => window.__MYCELIUM_E2E__.state())))
   const reconnectFallback = [reconnectedA, reconnectedB].some(state =>
     state.logs.some(line => line.includes('Libp2p session to ') && line.includes('falling back to WebRTC')))
   if (reconnectFallback) throw new Error('Browser reload recovery unexpectedly fell back to legacy WebRTC')
-  const postReloadContent = 'libp2p session recovered after browser reload'
-  const postReloadObjectId = await pages[0].page.evaluate(content => window.__MYCELIUM_E2E__.createLocalTestPost(content), postReloadContent)
-  await pages[0].page.evaluate(({ objectId, peerId }) => window.__MYCELIUM_E2E__.sendObject(objectId, peerId), {
-    objectId: postReloadObjectId, peerId: peerB
-  })
-  await pages[1].page.waitForFunction(async content =>
-    (await window.__MYCELIUM_E2E__.objectIdForPost(content)) !== null, postReloadContent, { timeout: 30_000 })
 
   console.log('APP_LIBP2P_SMOKE_PASS ' + JSON.stringify({
     peerA, peerB,
@@ -236,8 +302,9 @@ try {
     objectId,
     findResult,
     browserReloadRecovery: true,
-    transportPeerIdStable: transportPeerIdAfterReload === transportPeerIdBeforeReload,
-    postReloadObjectId,
+    reloadCycles,
+    reloadResults,
+    transportPeerIdsStable: true,
     isolatedDiscovery: true,
     isolatedRelay: true,
     productionServicesUsed: false
