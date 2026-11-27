@@ -8,3 +8,6 @@ __pycache__/
 *.py[cod]
 deploy.sh
 
+
+# Generated Node WebRTC Direct test peer bundle
+experiments/vps-mycelium-peer/peer.bundle.mjs

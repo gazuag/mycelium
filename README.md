@@ -152,6 +152,10 @@ loopback-permissive libp2p node factory and address rewrite are enabled only in
 Vite development mode with the E2E test API flag and are never included in
 production runtime selection.
 
+Direct-only Node peer tests are also available. Run `npm run test:libp2p-vps-local` to exercise the actual browser app against an isolated Node WebRTC Direct peer on the same machine, without a relay or production services.
+
+Run `npm run test:libp2p-vps` to run the same direct-only browser test against the isolated Google VPS on UDP 43091. Set `VPS_PUBLIC_IP` and `VPS_ALLOWED_SOURCE_IP`, and restrict temporary UDP ingress to the Mac public IPv4 /32.
+
 ## Testing with two browser windows or devices
 
 1. Open the app in two browser windows or two devices.
@@ -232,7 +236,7 @@ evidence category to avoid summing correlated object and FIND evidence.
 
 - The frontend defaults to `wss://discover.unfilter.ing:8443` for signalling and discovery.
 - Set `VITE_SIGNAL_SERVER_URL` in the local Vite environment to override the signalling/discovery WebSocket. Vite injects this value into `globalThis.VITE_SIGNAL_SERVER_URL`; if unset, the frontend uses `wss://discover.unfilter.ing:8443`. Use a separate local discovery database and endpoint for isolated network testing.
-- `VITE_LIBP2P_RUNTIME_ENABLED` defaults to `false`. Keep it disabled unless deliberately testing the experimental transport.
+- `VITE_LIBP2P_RUNTIME_ENABLED` defaults to `false`. Keep it disabled unless deliberately testing the experimental transport. `VITE_LIBP2P_NETWORK_NAMESPACE` defaults to `mycelium:mainnet`; use a distinct value for isolated test networks so their signed bindings cannot mix with production discovery.
 - `VITE_LIBP2P_RELAY_MULTIADDR` is an optional secure WSS Circuit Relay v2 multiaddr used for browser connection setup. The app validates it and still rejects application sessions that are not direct WebRTC connections.
 
 ### Optional Web Push sender

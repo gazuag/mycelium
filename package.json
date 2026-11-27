@@ -18,7 +18,9 @@
     "deploy:preview": "npx wrangler preview",
     "setup-hooks": "git config core.hooksPath .githooks",
     "test:libp2p-app": "node experiments/app-libp2p-two-browsers/run.mjs",
-    "test:libp2p-mixed": "node experiments/mixed-browser-python-multihop/run.mjs"
+    "test:libp2p-mixed": "node experiments/mixed-browser-python-multihop/run.mjs",
+    "test:libp2p-vps-local": "node experiments/vps-mycelium-peer/build.mjs && node experiments/app-libp2p-vps/run-local.mjs",
+    "test:libp2p-vps": "node experiments/vps-mycelium-peer/build.mjs && node experiments/app-libp2p-vps/run.mjs"
   },
   "dependencies": {
     "@libp2p/circuit-relay-v2": "4.2.18",

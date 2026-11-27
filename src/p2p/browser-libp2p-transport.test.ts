@@ -101,6 +101,37 @@ describe('BrowserLibp2pTransport', () => {
     expect(node.start).toHaveBeenCalledOnce();
     expect(node.dial).not.toHaveBeenCalled();
     expect(publishBinding).not.toHaveBeenCalled();
+    expect(() => transport.setSignallingSocket({ readyState: 1 } as WebSocket)).not.toThrow();
+    await transport.stop();
+  });
+
+  it('uses an explicitly configured isolated network namespace for signed bindings', async () => {
+    const identity = await makeIdentity();
+    const relayPeerId = peerIdFromPrivateKey(await generateKeyPair('Ed25519')).toString();
+    const node = fakeNode(() => {
+      const peerId = transport.localPeerId;
+      return peerId
+        ? [multiaddr('/dns4/relay.example.net/tcp/443/tls/ws/p2p/' + relayPeerId + '/p2p-circuit/webrtc/p2p/' + peerId)]
+        : [];
+    });
+    const publishBinding = vi.fn(async (_socket: WebSocket, record: SignedTransportBinding) => record.binding.revision);
+    const namespace = 'mycelium:isolated-network-test';
+    const transport = new BrowserLibp2pTransport(identity, {
+      namespace,
+      relayMultiaddr: '/dns4/relay.example.net/tcp/443/tls/ws/p2p/' + relayPeerId,
+      createNode: async () => node as never,
+      publishBinding
+    });
+
+    const result = await transport.start({ readyState: 1 } as WebSocket);
+
+    expect(result.published).toBe(true);
+    const record = publishBinding.mock.calls[0]?.[1];
+    expect(record?.binding.network_namespace).toBe(namespace);
+    await expect(verifyTransportBinding(record!, {
+      namespace,
+      highestSeenRevision: -1
+    })).resolves.toEqual(record);
     await transport.stop();
   });
 

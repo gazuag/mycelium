@@ -181,6 +181,47 @@ describe('BrowserLibp2pPeerSessionAdapter', () => {
     await adapter.stop();
   });
 
+  it('dials a verified public WebRTC Direct address without requiring a relay', async () => {
+    const fixture = await createFixture();
+    const directAddress = `/ip4/8.8.8.8/udp/41000/webrtc-direct/certhash/uEiDGrRzwKcqCCi3SWug0XrsOlguVRtt73feASunzPuTR5A/p2p/${fixture.remotePeerId}`;
+    const directRecord = await signTransportBinding({
+      ...fixture.record.binding,
+      address_leases: [{
+        type: 'multiaddr',
+        address: directAddress,
+        expires_at: fixture.record.binding.expires_at
+      }]
+    }, fixture.privateKey);
+    (fixture.connection as any).remoteAddr = multiaddr(directAddress);
+    const adapter = new BrowserLibp2pPeerSessionAdapter(fixture.node);
+    await adapter.start(() => {});
+    const manager = {
+      attachExternalDataChannel(_fingerprint: string, channel: { activate?: () => void }) {
+        channel.activate?.();
+      }
+    } as unknown as PeerConnectionManager;
+
+    const channel = await adapter.connect(directRecord, fixture.fingerprint, manager);
+
+    expect((fixture.node.dial as any).mock.calls[0][0].toString()).toBe(directAddress);
+    expect(channel.readyState).toBe('open');
+    await adapter.stop();
+  });
+
+  it('does not select a relay-only binding when no relay is configured', async () => {
+    const fixture = await createFixture();
+    const adapter = new BrowserLibp2pPeerSessionAdapter(fixture.node);
+    await adapter.start(() => {});
+
+    await expect(adapter.connect(fixture.record, fixture.fingerprint, {
+      attachExternalDataChannel() {}
+    } as unknown as PeerConnectionManager)).rejects.toThrow(
+      'Transport binding has no active WebRTC Direct or configured-relay address'
+    );
+    expect(fixture.node.dial).not.toHaveBeenCalled();
+    await adapter.stop();
+  });
+
   it('does not dial a private WebRTC Direct address from a signed binding', async () => {
     const fixture = await createFixture();
     const privateAddress = `/ip4/192.168.1.20/udp/41000/webrtc-direct/certhash/uEiDGrRzwKcqCCi3SWug0XrsOlguVRtt73feASunzPuTR5A/p2p/${fixture.remotePeerId}`;

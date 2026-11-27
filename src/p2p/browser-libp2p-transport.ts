@@ -29,6 +29,7 @@ type BrowserLibp2pNode = Libp2p;
 
 interface BrowserLibp2pTransportOptions {
   relayMultiaddr?: string;
+  namespace?: string;
   addressWaitTimeoutMs?: number;
   addressCheckIntervalMs?: number;
   bindingRefreshBeforeExpiryMs?: number;
@@ -204,6 +205,7 @@ export class BrowserLibp2pTransport {
   private stopped = false;
   private nodeStopPromise: Promise<void> | null = null;
   private readonly relayMultiaddr: string | undefined;
+  private readonly namespace: string;
   private readonly nodeFactory: NonNullable<BrowserLibp2pTransportOptions['createNode']>;
   private readonly publishBinding: NonNullable<BrowserLibp2pTransportOptions['publishBinding']>;
   private readonly addressWaitTimeoutMs: number;
@@ -225,6 +227,7 @@ export class BrowserLibp2pTransport {
     options: BrowserLibp2pTransportOptions = {}
   ) {
     this.relayMultiaddr = options.relayMultiaddr?.trim() || undefined;
+    this.namespace = options.namespace?.trim() || MYCELIUM_MAINNET_NAMESPACE;
     this.nodeFactory = options.createNode ?? createBrowserLibp2pNode;
     this.publishBinding = options.publishBinding ?? publishTransportBinding;
     this.addressWaitTimeoutMs = options.addressWaitTimeoutMs ?? ADDRESS_WAIT_TIMEOUT_MS;
@@ -286,7 +289,7 @@ export class BrowserLibp2pTransport {
     address: string
   ): Promise<void> {
     const storedRevision = await loadTransportBindingHighestRevision(
-      MYCELIUM_MAINNET_NAMESPACE,
+      this.namespace,
       fingerprint,
       peerId
     );
@@ -298,7 +301,7 @@ export class BrowserLibp2pTransport {
     const record = await signTransportBinding({
       domain: 'mycelium.transport-binding',
       schema_version: 1,
-      network_namespace: MYCELIUM_MAINNET_NAMESPACE,
+      network_namespace: this.namespace,
       mycelium_public_key: this.identity.publicKey,
       mycelium_fingerprint: fingerprint,
       peer_id: peerId,
@@ -410,7 +413,7 @@ export class BrowserLibp2pTransport {
       while (next < fingerprints.length) {
         const fingerprint = fingerprints[next++];
         try {
-          const records = await getTransportBindings(socket, MYCELIUM_MAINNET_NAMESPACE, fingerprint);
+          const records = await getTransportBindings(socket, this.namespace, fingerprint);
           results.set(fingerprint, records);
         } catch (error) {
           failures.push(new Error(`Could not fetch transport bindings for ${fingerprint}: ${error instanceof Error ? error.message : String(error)}`));
@@ -460,7 +463,8 @@ export class BrowserLibp2pTransport {
   }
 
   setSignallingSocket(socket: WebSocket): void {
-    if (this.stopped || !this.bindingRefreshContext) {
+    if (this.stopped || !this.relayMultiaddr) return;
+    if (!this.bindingRefreshContext) {
       throw new Error('Browser libp2p transport has no active binding publication context');
     }
     this.bindingRefreshContext = { ...this.bindingRefreshContext, socket };

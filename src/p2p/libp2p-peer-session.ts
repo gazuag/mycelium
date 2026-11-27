@@ -95,7 +95,7 @@ function selectBindingAddress(
   record: SignedTransportBinding,
   expectedFingerprint: string,
   namespace: string,
-  relayMultiaddr: string
+  relayMultiaddr?: string
 ): { peerId: string; address: ReturnType<typeof multiaddr> } {
   if (record.binding.network_namespace !== namespace) {
     throw new Error('Transport binding belongs to a different network namespace');
@@ -115,7 +115,9 @@ function selectBindingAddress(
   }
 
   const peerId = record.binding.peer_id;
-  const relayPrefix = parseSecureRelayAddress(relayMultiaddr).address.toString() + '/p2p-circuit/webrtc/';
+  const relayPrefix = relayMultiaddr
+    ? parseSecureRelayAddress(relayMultiaddr).address.toString() + '/p2p-circuit/webrtc/'
+    : null;
   const activeLeases = record.binding.address_leases
     .filter((candidate) => candidate.type === 'multiaddr'
       && typeof candidate.address === 'string'
@@ -125,9 +127,11 @@ function selectBindingAddress(
     .filter((candidate) => candidate.address.includes('/webrtc-direct/')
       && isPublicWebRtcDirectAddress(candidate.address))
     .sort((a, b) => Date.parse(b.expires_at) - Date.parse(a.expires_at))[0]
-    ?? activeLeases
-      .filter((candidate) => candidate.address.startsWith(relayPrefix))
-      .sort((a, b) => Date.parse(b.expires_at) - Date.parse(a.expires_at))[0];
+    ?? (relayPrefix
+      ? activeLeases
+        .filter((candidate) => candidate.address.startsWith(relayPrefix))
+        .sort((a, b) => Date.parse(b.expires_at) - Date.parse(a.expires_at))[0]
+      : undefined);
 
   if (!lease) {
     throw new Error('Transport binding has no active WebRTC Direct or configured-relay address');
@@ -155,10 +159,10 @@ export class BrowserLibp2pPeerSessionAdapter {
 
   constructor(
     private readonly node: Libp2p,
-    private readonly relayMultiaddr: string,
+    private readonly relayMultiaddr?: string,
     options: BrowserLibp2pPeerSessionAdapterOptions = {}
   ) {
-    parseSecureRelayAddress(relayMultiaddr);
+    if (relayMultiaddr?.trim()) parseSecureRelayAddress(relayMultiaddr);
     this.localPeerId = node.peerId.toString();
     this.namespace = options.namespace ?? MYCELIUM_MAINNET_NAMESPACE;
     this.protocol = options.protocol ?? MYCELIUM_PEER_SESSION_PROTOCOL;

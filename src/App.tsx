@@ -3703,26 +3703,28 @@ function App() {
         : null;
       const localTestNodeFactory = localTestHelpers?.createLocalBrowserLibp2pNode;
       if (localTestNodeFactory) addLog('Using the loopback-permissive libp2p node factory for isolated E2E testing only');
+      const networkNamespace = import.meta.env.VITE_LIBP2P_NETWORK_NAMESPACE?.trim() || undefined;
       transport = new transportModule.BrowserLibp2pTransport(identity, {
         relayMultiaddr: import.meta.env.VITE_LIBP2P_RELAY_MULTIADDR,
+        namespace: networkNamespace,
         ...(localTestNodeFactory ? { createNode: localTestNodeFactory } : {})
       });
       addLog('Starting additive browser libp2p transport runtime');
       const started = await transport.start(initialSocket);
       if (!active) return;
-      if (!started.published) {
-        addLog(`Browser libp2p node ${started.peerId} is running without a published relay address; keeping WebRTC as the application transport`);
-        return;
+      if (started.published) {
+        addLog(`Browser libp2p transport ready and binding published for ${started.peerId}`);
+      } else {
+        addLog(`Browser libp2p node ${started.peerId} is running in direct-dial-only mode; no relay address is published`);
       }
-      addLog(`Browser libp2p transport ready and binding published for ${started.peerId}`);
 
       const node = transport.getNode();
       const relayMultiaddr = transport.getRelayMultiaddr();
-      if (!node || !relayMultiaddr) throw new Error('Libp2p node or relay configuration disappeared during session setup');
+      if (!node) throw new Error('Libp2p node disappeared during session setup');
       const sessionNode = localTestHelpers
         ? localTestHelpers.createLocalBrowserSessionNode(node)
         : node;
-      sessions = new sessionModule.BrowserLibp2pPeerSessionAdapter(sessionNode, relayMultiaddr);
+      sessions = new sessionModule.BrowserLibp2pPeerSessionAdapter(sessionNode, relayMultiaddr ?? undefined, { namespace: networkNamespace });
       await sessions.start(async (transportPeerId, channel) => {
         let binding = bindingByTransportPeer.get(transportPeerId);
         for (let retry = 0; !binding && retry < 20 && active; retry += 1) {
