@@ -130,9 +130,12 @@ different discovery-server environment, set `MYCELIUM_SERVER_PYTHON`.
 This launches two independent browser contexts running the actual Mycelium
 app, a temporary local TLS discovery server, and a temporary local Circuit
 Relay v2 helper. It verifies signed binding publication/discovery, direct
-libp2p application sessions, signed post delivery, and FIND retrieval. It does
-not contact production discovery, the VPS, or the deployed relay. To open the
-two app instances visibly instead of headlessly, run
+libp2p application sessions, signed post delivery, and FIND retrieval. It then
+reloads one app, verifies that its Mycelium and transport identities persist,
+and confirms that the other browser reconnects over libp2p without legacy
+WebRTC fallback before another post is delivered. It does not contact
+production discovery, the VPS, or the deployed relay. To open the two app
+instances visibly instead of headlessly, run
 `npm run test:libp2p-app -- --headed`; press Enter in the terminal to close the
 browsers and stop the temporary services.
 

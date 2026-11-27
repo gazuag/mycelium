@@ -197,7 +197,7 @@ export class BrowserLibp2pPeerSessionAdapter {
         }
 
         const channel = new Libp2pDataChannelAdapter(stream);
-        this.trackSession(transportPeerId, channel);
+        this.trackSession(transportPeerId, channel, connection);
 
         try {
           await onIncoming(transportPeerId, channel, connection);
@@ -257,7 +257,7 @@ export class BrowserLibp2pPeerSessionAdapter {
       });
 
       channel = new Libp2pDataChannelAdapter(stream);
-      this.trackSession(authenticatedPeerId, channel);
+      this.trackSession(authenticatedPeerId, channel, connection);
       manager.attachExternalDataChannel(expectedMyceliumFingerprint, channel);
       return channel;
     } catch (error) {
@@ -297,11 +297,23 @@ export class BrowserLibp2pPeerSessionAdapter {
     return remoteHasDirectListener || this.localPeerId < remoteTransportPeerId;
   }
 
-  private trackSession(transportPeerId: string, channel: Libp2pDataChannelAdapter) {
+  private trackSession(
+    transportPeerId: string,
+    channel: Libp2pDataChannelAdapter,
+    connection: Connection
+  ) {
     this.sessions.set(transportPeerId, channel);
     channel.addCloseListener(() => {
       if (this.sessions.get(transportPeerId) === channel) {
         this.sessions.delete(transportPeerId);
+      }
+      // A Mycelium application session owns its libp2p connection. Retaining a
+      // connection after its only application stream closes can leave a stale
+      // muxer in the connection manager, especially when the remote browser reloads.
+      if (connection.status === 'open') {
+        void connection.close().catch(() => {
+          connection.abort(new Error('Closed libp2p connection after its Mycelium session ended'));
+        });
       }
     });
   }

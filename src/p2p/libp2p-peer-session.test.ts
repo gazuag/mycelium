@@ -64,6 +64,7 @@ async function createFixture(localPeerIdOverride = '0000-local-peer') {
     remotePeer: { toString: () => remotePeerId },
     remoteAddr: multiaddr('/ip4/203.0.113.10/udp/40000/webrtc/p2p/' + remotePeerId),
     direct: true,
+    status: 'open',
     limits: undefined,
     newStream: vi.fn(async () => stream as unknown as Stream),
     close: vi.fn(async () => {}),
@@ -153,6 +154,7 @@ describe('BrowserLibp2pPeerSessionAdapter', () => {
 
     channel.close();
     expect(adapter.activeSessionCount).toBe(0);
+    expect(fixture.connection.close).toHaveBeenCalledOnce();
     await adapter.stop();
   });
 

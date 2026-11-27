@@ -3080,9 +3080,13 @@ function App() {
     if (import.meta.env.VITE_LIBP2P_RUNTIME_ENABLED === 'true'
       && libp2pPreferredPeerIdsRef.current.has(peerId)
       && !libp2pFallbackPeerIdsRef.current.has(peerId)) {
-      const connect = libp2pPeerConnectRef.current;
-      if (connect) {
-        void connect(peerId);
+      const refresh = libp2pRefreshContactsRef.current;
+      if (refresh) {
+        window.setTimeout(() => {
+          void refresh().catch((error: unknown) => {
+            addLog(`Libp2p reconnect binding refresh failed for ${peerId}: ${error instanceof Error ? error.message : String(error)}`);
+          });
+        }, 750);
       } else {
         pendingLibp2pPeerIdsRef.current.add(peerId);
       }
@@ -3149,6 +3153,23 @@ function App() {
         continue;
       }
 
+      const prefersLibp2p = import.meta.env.VITE_LIBP2P_RUNTIME_ENABLED === 'true'
+        && libp2pPreferredPeerIdsRef.current.has(peerId)
+        && !libp2pFallbackPeerIdsRef.current.has(peerId);
+      if (prefersLibp2p) {
+        const refresh = libp2pRefreshContactsRef.current;
+        if (refresh) {
+          window.setTimeout(() => {
+            void refresh().catch((error: unknown) => {
+              addLog(`Libp2p peer-list binding refresh failed for ${peerId}: ${error instanceof Error ? error.message : String(error)}`);
+            });
+          }, 750);
+        } else {
+          pendingLibp2pPeerIdsRef.current.add(peerId);
+        }
+        addLog(`${sourceLabel} delegating ${peerId} dial election to the verified libp2p transport identity`);
+        continue;
+      }
       const manager = peerManagersRef.current[peerId];
       const channelState = manager?.getDataChannelState() ?? 'missing';
       if (channelState === 'open') {
@@ -3733,16 +3754,28 @@ function App() {
         try {
           const record = recordsByFingerprint.get(fingerprint);
           if (!active || !record || !hasActiveAddressLease(record)
-            || blockedPeersRef.current.has(fingerprint) || fingerprint === identity.id) return false;
+            || blockedPeersRef.current.has(fingerprint) || fingerprint === identity.id) {
+            settlePeerRecoveryAttempt(fingerprint, false);
+            return false;
+          }
           const current = peerManagersRef.current[fingerprint];
-          if (current && externalPeerManagersRef.current.has(current) && current.isDataChannelOpen()) return true;
+          if (current && externalPeerManagersRef.current.has(current) && current.isDataChannelOpen()) {
+            settlePeerRecoveryAttempt(fingerprint, true);
+            return true;
+          }
           if (libp2pFallbackPeerIdsRef.current.has(fingerprint)
             && current && !externalPeerManagersRef.current.has(current)
             && (current.isDataChannelOpen() || current.isNegotiating())) {
+            settlePeerRecoveryAttempt(fingerprint, false);
             return false;
           }
           if (current && !externalPeerManagersRef.current.has(current)) {
             closeAndRemoveAuthenticatedPeerManager(fingerprint, current);
+          }
+          if (!sessions) {
+            pendingLibp2pPeerIdsRef.current.add(fingerprint);
+            settlePeerRecoveryAttempt(fingerprint, false);
+            return false;
           }
           const remoteHasActiveDirectListener = record.binding.address_leases.some((lease) =>
             lease.type === 'multiaddr'
@@ -3750,7 +3783,11 @@ function App() {
             && Number.isFinite(Date.parse(lease.expires_at))
             && Date.parse(lease.expires_at) > Date.now()
           );
-          if (!sessions?.shouldInitiate(record.binding.peer_id, remoteHasActiveDirectListener)) return false;
+          if (!sessions.shouldInitiate(record.binding.peer_id, remoteHasActiveDirectListener)) {
+            addLog(`Libp2p connection to ${fingerprint} deferred: remote transport peer is the designated dialer`);
+            settlePeerRecoveryAttempt(fingerprint, false);
+            return false;
+          }
           if (!startPeerAttemptTimeout(fingerprint, 30_000, 'outbound')) {
             addLog(`Libp2p session to ${fingerprint} deferred: application peer capacity is full`);
             return false;
@@ -3771,9 +3808,15 @@ function App() {
                 lastError = error;
                 const message = error instanceof Error ? error.message : String(error);
                 const protocolNotReady = /protocol selection failed|no protocol handler|protocol not supported/i.test(message);
-                if (!protocolNotReady || attempt === 4 || !active) throw error;
-                addLog(`Libp2p peer-session protocol is not ready at ${fingerprint}; retrying (${attempt + 1}/4)`);
-                await new Promise((resolve) => window.setTimeout(resolve, 750));
+                const transientDialFailure = (typeof Event !== 'undefined' && error instanceof Event)
+                  || /dial|connection|timeout|timed\s*out|webrtc|relay|ice|network|aborted/i.test(message);
+                const retryLimit = protocolNotReady ? 5 : 2;
+                if ((!protocolNotReady && !transientDialFailure) || attempt >= retryLimit - 1 || !active) throw error;
+                const delayMs = protocolNotReady ? 250 : 750;
+                addLog(protocolNotReady
+                  ? `Libp2p peer-session protocol is not ready at ${fingerprint}; retrying (${attempt + 1}/${retryLimit})`
+                  : `Libp2p session dial to ${fingerprint} failed transiently; retrying (${attempt + 1}/${retryLimit}): ${message}`);
+                await new Promise((resolve) => window.setTimeout(resolve, delayMs));
               }
             }
             if (lastError) throw lastError;
@@ -3798,6 +3841,8 @@ function App() {
           connectingPeerIds.delete(fingerprint);
         }
       };
+
+      libp2pPeerConnectRef.current = connectPeer;
 
       const refreshContacts = async () => {
         if (refreshInFlight) {
