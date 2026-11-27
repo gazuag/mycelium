@@ -3669,9 +3669,10 @@ function App() {
       ]);
       if (!active) return;
       hasActiveAddressLease = sessionModule.hasActiveTransportBindingAddress;
-      const localTestNodeFactory = import.meta.env.DEV && import.meta.env.VITE_E2E_TEST_API === 'true'
-        ? (await import('./integration/helpers/local-libp2p-node')).createLocalBrowserLibp2pNode
-        : undefined;
+      const localTestHelpers = import.meta.env.DEV && import.meta.env.VITE_E2E_TEST_API === 'true'
+        ? await import('./integration/helpers/local-libp2p-node')
+        : null;
+      const localTestNodeFactory = localTestHelpers?.createLocalBrowserLibp2pNode;
       if (localTestNodeFactory) addLog('Using the loopback-permissive libp2p node factory for isolated E2E testing only');
       transport = new transportModule.BrowserLibp2pTransport(identity, {
         relayMultiaddr: import.meta.env.VITE_LIBP2P_RELAY_MULTIADDR,
@@ -3689,7 +3690,10 @@ function App() {
       const node = transport.getNode();
       const relayMultiaddr = transport.getRelayMultiaddr();
       if (!node || !relayMultiaddr) throw new Error('Libp2p node or relay configuration disappeared during session setup');
-      sessions = new sessionModule.BrowserLibp2pPeerSessionAdapter(node, relayMultiaddr);
+      const sessionNode = localTestHelpers
+        ? localTestHelpers.createLocalBrowserSessionNode(node)
+        : node;
+      sessions = new sessionModule.BrowserLibp2pPeerSessionAdapter(sessionNode, relayMultiaddr);
       await sessions.start(async (transportPeerId, channel) => {
         let binding = bindingByTransportPeer.get(transportPeerId);
         for (let retry = 0; !binding && retry < 20 && active; retry += 1) {

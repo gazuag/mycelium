@@ -118,12 +118,14 @@ dependencies and run:
 ```bash
 python3 -m venv mycelium-server/.venv
 mycelium-server/.venv/bin/python -m pip install -r mycelium-server/requirements.txt
+(cd mycelium-peer && ./install.sh && ./.venv/bin/python -m pip install -r requirements-libp2p.txt)
 nvm use
 npm run test:libp2p-app
 ```
 
-If using another Python environment, set `MYCELIUM_SERVER_PYTHON` to its
-interpreter path before running the test.
+The mixed browser/Python test uses `mycelium-peer/.venv/bin/python` when it
+exists. If using another peer environment, set `MYCELIUM_PEER_PYTHON`; for a
+different discovery-server environment, set `MYCELIUM_SERVER_PYTHON`.
 
 This launches two independent browser contexts running the actual Mycelium
 app, a temporary local TLS discovery server, and a temporary local Circuit
@@ -132,9 +134,20 @@ libp2p application sessions, signed post delivery, and FIND retrieval. It does
 not contact production discovery, the VPS, or the deployed relay. To open the
 two app instances visibly instead of headlessly, run
 `npm run test:libp2p-app -- --headed`; press Enter in the terminal to close the
-browsers and stop the temporary services. The test-only loopback-permissive
-libp2p node factory is enabled only in Vite development mode with the E2E test
-API flag and is never included in production runtime selection.
+browsers and stop the temporary services.
+
+For the mixed browser/Python topology, run `npm run test:libp2p-mixed`. This
+starts the actual Mycelium app plus two independent Python peers. The browser
+connects directly to Python A, which connects directly to Python B. The test
+verifies signed object replication from the browser through A to B, removes A's
+copy, and retrieves the object through a multi-hop FIND. Use
+`npm run test:libp2p-mixed -- --headed` to inspect the live app while the
+isolated network runs. Press Enter to stop all temporary services. Python A/B
+use signed discovery bindings for identity mapping; the test harness supplies
+loopback dial addresses for their local direct connection. The test-only
+loopback-permissive libp2p node factory and address rewrite are enabled only in
+Vite development mode with the E2E test API flag and are never included in
+production runtime selection.
 
 ## Testing with two browser windows or devices
 
