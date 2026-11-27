@@ -94,11 +94,21 @@ const reloadCyclesArg = process.argv.find(argument => argument.startsWith('--rel
 const reloadCycles = reloadCyclesArg ? Number(reloadCyclesArg.split('=')[1]) : 1
 const reloadDelayArg = process.argv.find(argument => argument.startsWith('--reload-delay-ms='))
 const reloadDelayMs = reloadDelayArg ? Number(reloadDelayArg.split('=')[1]) : 0
+const soakDurationArg = process.argv.find(argument => argument.startsWith('--soak-duration-ms='))
+const soakDurationMs = soakDurationArg ? Number(soakDurationArg.split('=')[1]) : 0
+const soakIntervalArg = process.argv.find(argument => argument.startsWith('--soak-interval-ms='))
+const soakIntervalMs = soakIntervalArg ? Number(soakIntervalArg.split('=')[1]) : 10_000
 if (!Number.isInteger(reloadCycles) || reloadCycles < 1 || reloadCycles > 20) {
   throw new Error('--reload-cycles must be an integer between 1 and 20')
 }
 if (!Number.isInteger(reloadDelayMs) || reloadDelayMs < 0 || reloadDelayMs > 60_000) {
   throw new Error('--reload-delay-ms must be an integer between 0 and 60000')
+}
+if (!Number.isInteger(soakDurationMs) || soakDurationMs < 0 || soakDurationMs > 3_600_000) {
+  throw new Error('--soak-duration-ms must be an integer between 0 and 3600000')
+}
+if (!Number.isInteger(soakIntervalMs) || soakIntervalMs < 1_000 || soakIntervalMs > 60_000) {
+  throw new Error('--soak-interval-ms must be an integer between 1000 and 60000')
 }
 const temp = await mkdtemp(join(tmpdir(), 'mycelium-app-libp2p-'))
 const cert = join(temp, 'localhost-cert.pem')
@@ -200,6 +210,50 @@ try {
   ) !== null, 'local app libp2p transport smoke test', { timeout: 20_000 })
   const findResult = await pages[1].page.evaluate(({ objectId, peerId }) => window.__MYCELIUM_E2E__.findObject(objectId, peerId), { objectId, peerId: peerA })
   if (!findResult.found) throw new Error('The remote browser could not FIND the post sent over the libp2p app session')
+
+  const soakResults = []
+  if (soakDurationMs > 0) {
+    const soakDeadline = Date.now() + soakDurationMs
+    let iteration = 0
+    while (Date.now() < soakDeadline) {
+      await Promise.all([
+        pages[0].page.waitForFunction(peerId =>
+          window.__MYCELIUM_E2E__.state().connectedPeers.includes(peerId),
+        peerB, { timeout: 15_000 }),
+        pages[1].page.waitForFunction(peerId =>
+          window.__MYCELIUM_E2E__.state().connectedPeers.includes(peerId),
+        peerA, { timeout: 15_000 })
+      ])
+
+      const content = `libp2p continuous session soak ${iteration + 1}`
+      const soakObjectId = await pages[0].page.evaluate(value =>
+        window.__MYCELIUM_E2E__.createLocalTestPost(value), content)
+      await pages[0].page.evaluate(({ objectId, peerId }) =>
+        window.__MYCELIUM_E2E__.sendObject(objectId, peerId),
+      { objectId: soakObjectId, peerId: peerB })
+      await pages[1].page.waitForFunction(async value =>
+        (await window.__MYCELIUM_E2E__.objectIdForPost(value)) !== null,
+      content, { timeout: 20_000 })
+      const soakFind = await pages[1].page.evaluate(({ objectId, peerId }) =>
+        window.__MYCELIUM_E2E__.findObject(objectId, peerId),
+      { objectId: soakObjectId, peerId: peerA })
+      if (!soakFind.found) throw new Error(`Continuous soak FIND failed on iteration ${iteration + 1}`)
+
+      const states = await Promise.all(pages.map(({ page }) =>
+        page.evaluate(() => window.__MYCELIUM_E2E__.state())))
+      if (states.some(state =>
+        state.logs.some(line => line.includes('Libp2p session to ') && line.includes('falling back to WebRTC')))) {
+        throw new Error(`Continuous soak unexpectedly fell back to legacy WebRTC on iteration ${iteration + 1}`)
+      }
+      soakResults.push({ iteration: iteration + 1, objectId: soakObjectId, found: true })
+      iteration += 1
+
+      const remainingMs = soakDeadline - Date.now()
+      if (remainingMs > 0) {
+        await new Promise(resolve => setTimeout(resolve, Math.min(soakIntervalMs, remainingMs)))
+      }
+    }
+  }
 
   const transportPeerIds = [finalA, finalB].map(state => {
     const prefix = 'Browser libp2p transport ready and binding published for '
@@ -310,6 +364,9 @@ try {
     objectId,
     findResult,
     browserReloadRecovery: true,
+    soakDurationMs,
+    soakIntervalMs,
+    soakResults,
     reloadCycles,
     reloadDelayMs,
     reloadResults,
