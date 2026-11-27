@@ -92,8 +92,13 @@ async function waitForApp(page, label) {
 const headed = process.argv.includes('--headed')
 const reloadCyclesArg = process.argv.find(argument => argument.startsWith('--reload-cycles='))
 const reloadCycles = reloadCyclesArg ? Number(reloadCyclesArg.split('=')[1]) : 1
+const reloadDelayArg = process.argv.find(argument => argument.startsWith('--reload-delay-ms='))
+const reloadDelayMs = reloadDelayArg ? Number(reloadDelayArg.split('=')[1]) : 0
 if (!Number.isInteger(reloadCycles) || reloadCycles < 1 || reloadCycles > 20) {
   throw new Error('--reload-cycles must be an integer between 1 and 20')
+}
+if (!Number.isInteger(reloadDelayMs) || reloadDelayMs < 0 || reloadDelayMs > 60_000) {
+  throw new Error('--reload-delay-ms must be an integer between 0 and 60000')
 }
 const temp = await mkdtemp(join(tmpdir(), 'mycelium-app-libp2p-'))
 const cert = join(temp, 'localhost-cert.pem')
@@ -206,6 +211,9 @@ try {
 
   const reloadResults = []
   for (let cycle = 0; cycle < reloadCycles; cycle += 1) {
+    if (reloadDelayMs > 0) {
+      await new Promise(resolve => setTimeout(resolve, reloadDelayMs))
+    }
     const targetIndex = cycle % 2
     const remoteIndex = 1 - targetIndex
     const targetPeerId = targetIndex === 0 ? peerA : peerB
@@ -303,6 +311,7 @@ try {
     findResult,
     browserReloadRecovery: true,
     reloadCycles,
+    reloadDelayMs,
     reloadResults,
     transportPeerIdsStable: true,
     isolatedDiscovery: true,

@@ -12,6 +12,6 @@ The test waits for both app instances to publish signed transport bindings, disc
 
 Use `npm run test:libp2p-app -- --headed` to inspect the two live application windows. Press Enter in the terminal to stop the isolated services.
 
-The default run performs one browser reload. For a longer alternating-peer reconnect test, use `npm run test:libp2p-app -- --reload-cycles=6` (1–20 cycles supported). Each cycle reloads one browser, verifies that its Mycelium identity and transport Peer ID persist, waits for both peers to reconnect without legacy fallback, and sends/finds another signed post over the recovered session.
+The default run performs one browser reload. For a longer alternating-peer reconnect test, use `npm run test:libp2p-app -- --reload-cycles=6` (1–20 cycles supported). Each cycle reloads one browser, verifies that its Mycelium identity and transport Peer ID persist, waits for both peers to reconnect without legacy fallback, and sends/finds another signed post over the recovered session. To pace a long run below the discovery server's real 10-publications-per-IP-per-minute limit, add `--reload-delay-ms=7000`; the delay defaults to zero.
 
 The relay is not allowed to carry Mycelium application streams: the session adapter accepts only direct WebRTC connections. The runner does not use production discovery, the Strato VPS, or the deployed relay.
