@@ -2,6 +2,8 @@
 
 interface ImportMetaEnv {
   readonly VITE_E2E_TEST_API?: string;
+  readonly VITE_LIBP2P_RELAY_MULTIADDR?: string;
+  readonly VITE_LIBP2P_RUNTIME_ENABLED?: string;
 }
 
 interface MyceliumE2ETestAPI {

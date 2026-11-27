@@ -1,0 +1,28 @@
+[Unit]
+Description=Mycelium libp2p Circuit Relay v2 helper
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=ig
+Group=ig
+SupplementaryGroups=tls-cert
+WorkingDirectory=/home/ig/mycelium-libp2p-relay
+EnvironmentFile=/home/ig/.config/mycelium-libp2p-relay.env
+ExecStart=/home/ig/.local/opt/node-v22.23.4-linux-x64/bin/node /home/ig/mycelium-libp2p-relay/server.mjs
+Restart=on-failure
+RestartSec=5
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=/home/ig/.local/share/mycelium-libp2p-relay
+ReadOnlyPaths=/etc/letsencrypt/live/discover.unfilter.ing /etc/letsencrypt/archive/discover.unfilter.ing
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+LockPersonality=true
+LimitNOFILE=4096
+
+[Install]
+WantedBy=multi-user.target

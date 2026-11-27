@@ -1,0 +1,2 @@
+# Optional experimental WebRTC Direct transport; the default peer remains aiortc.
+libp2p[webrtc]==0.8.2

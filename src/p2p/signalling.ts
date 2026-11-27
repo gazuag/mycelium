@@ -5,6 +5,7 @@ import {
   type PeerSignalEnvelope,
   type PeerSignalType
 } from '../crypto/peer-signalling';
+import { handleTransportBindingResult } from '../services/transport-binding-discovery';
 
 export type SignalMessage =
   | EncryptedPeerSignalMessage
@@ -193,6 +194,10 @@ export function connectToSignalling(
   socket.addEventListener('message', (event) => {
     try {
       const parsed = JSON.parse(event.data);
+      if (parsed?.type === 'TRANSPORT_BINDING_RESULT') {
+        handleTransportBindingResult(parsed);
+        return;
+      }
       // Route Mycelium DISCOVERY_RESULT packets as a typed discovery-result message.
       if (parsed?.protocol === 'mycelium' && parsed?.type === 'DISCOVERY_RESULT') {
         onMessage({ type: 'discovery-result', packet: parsed });

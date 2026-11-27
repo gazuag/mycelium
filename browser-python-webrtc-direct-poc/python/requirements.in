@@ -1,0 +1,2 @@
+libp2p[webrtc]==0.8.2
+cbor2==5.6.5

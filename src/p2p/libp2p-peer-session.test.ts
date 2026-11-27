@@ -1,0 +1,295 @@
+import { webcrypto } from 'node:crypto';
+import { generateKeyPair } from '@libp2p/crypto/keys';
+import { peerIdFromPrivateKey } from '@libp2p/peer-id';
+import type { Connection, Stream } from '@libp2p/interface';
+import type { Libp2p } from 'libp2p';
+import { multiaddr } from '@multiformats/multiaddr';
+import { describe, expect, it, vi } from 'vitest';
+
+import { exportPrivateKey, exportPublicKey, generateIdentityKeyPair } from '../crypto/identity';
+import { signTransportBinding, transportBindingFingerprint } from '../crypto/transport-binding';
+import type { PeerConnectionManager } from './webrtc';
+import { BrowserLibp2pPeerSessionAdapter } from './libp2p-peer-session';
+
+Object.defineProperty(globalThis, 'crypto', { value: webcrypto, configurable: true });
+
+class FakeStream extends EventTarget {
+  maxReadBufferLength = 0;
+  maxWriteBufferLength = 0;
+  sent: Uint8Array[] = [];
+  abort = vi.fn((_error: Error) => this.dispatchEvent(new Event('close')));
+  send = vi.fn((data: Uint8Array) => {
+    this.sent.push(data);
+    return true;
+  });
+}
+
+async function createFixture(localPeerIdOverride = '0000-local-peer') {
+  const identity = await generateIdentityKeyPair();
+  const publicKey = await exportPublicKey(identity.publicKey);
+  const privateKey = await exportPrivateKey(identity.privateKey);
+  const fingerprint = await transportBindingFingerprint(publicKey);
+
+  const remoteTransportKey = await generateKeyPair('Ed25519');
+  const remotePeerId = peerIdFromPrivateKey(remoteTransportKey).toString();
+  const relayKey = await generateKeyPair('Ed25519');
+  const relayPeerId = peerIdFromPrivateKey(relayKey).toString();
+  const relayMultiaddr = '/dns4/relay.example.test/tcp/9443/tls/ws/p2p/' + relayPeerId;
+  const address = relayMultiaddr + '/p2p-circuit/webrtc/p2p/' + remotePeerId;
+
+  const issuedAt = new Date();
+  const expiresAt = new Date(issuedAt.getTime() + 23 * 60 * 60 * 1000);
+  const toTimestamp = (value: Date) => value.toISOString().replace(/\.\d{3}Z$/, 'Z');
+  const record = await signTransportBinding({
+    domain: 'mycelium.transport-binding',
+    schema_version: 1,
+    network_namespace: 'mycelium:mainnet',
+    mycelium_public_key: publicKey,
+    mycelium_fingerprint: fingerprint,
+    peer_id: remotePeerId,
+    transport_key_type: 'libp2p-ed25519',
+    revision: 0,
+    issued_at: toTimestamp(issuedAt),
+    expires_at: toTimestamp(expiresAt),
+    revoked: false,
+    address_leases: [{
+      type: 'multiaddr',
+      address,
+      expires_at: toTimestamp(expiresAt)
+    }]
+  }, privateKey);
+
+  const stream = new FakeStream();
+  const connection = {
+    remotePeer: { toString: () => remotePeerId },
+    remoteAddr: multiaddr('/ip4/203.0.113.10/udp/40000/webrtc/p2p/' + remotePeerId),
+    direct: true,
+    limits: undefined,
+    newStream: vi.fn(async () => stream as unknown as Stream),
+    close: vi.fn(async () => {}),
+  } as unknown as Connection;
+
+  let incomingHandler: ((stream: Stream, connection: Connection) => void | Promise<void>) | undefined;
+  const node = {
+    peerId: { toString: () => localPeerIdOverride ?? remotePeerId },
+    dial: vi.fn(async () => connection),
+    handle: vi.fn(async (_protocol: string, handler: typeof incomingHandler) => {
+      incomingHandler = handler;
+    }),
+    unhandle: vi.fn(async () => {})
+  } as unknown as Libp2p;
+
+  return {
+    fingerprint,
+    privateKey,
+    remotePeerId,
+    relayMultiaddr,
+    address,
+    record,
+    stream,
+    connection,
+    node,
+    getIncomingHandler: () => incomingHandler
+  };
+}
+
+describe('BrowserLibp2pPeerSessionAdapter', () => {
+  it('opens only a verified direct WebRTC stream and attaches it using the Mycelium fingerprint', async () => {
+    const fixture = await createFixture();
+    const adapter = new BrowserLibp2pPeerSessionAdapter(fixture.node, fixture.relayMultiaddr);
+    await adapter.start(() => {});
+
+    const manager = {
+      attachExternalDataChannel: vi.fn((_remoteFingerprint: string, channel: { activate?: () => void }) => channel.activate?.())
+    } as unknown as PeerConnectionManager;
+
+    const channel = await adapter.connect(fixture.record, fixture.fingerprint, manager);
+
+    expect(fixture.node.dial).toHaveBeenCalledOnce();
+    expect((fixture.node.dial as any).mock.calls[0][0].toString()).toBe(fixture.address);
+    expect(fixture.connection.newStream).toHaveBeenCalledWith(
+      '/mycelium/peer-session/1.0.0',
+      expect.objectContaining({ runOnLimitedConnection: false })
+    );
+    expect(manager.attachExternalDataChannel).toHaveBeenCalledWith(fixture.fingerprint, channel);
+    expect(channel.readyState).toBe('open');
+    expect(adapter.activeSessionCount).toBe(1);
+
+    channel.close();
+    expect(adapter.activeSessionCount).toBe(0);
+    await adapter.stop();
+  });
+
+  it('dials a signed WebRTC Direct address and accepts the direct connection path', async () => {
+    const fixture = await createFixture();
+    const directAddress = `/ip4/8.8.8.8/udp/41000/webrtc-direct/certhash/uEiDGrRzwKcqCCi3SWug0XrsOlguVRtt73feASunzPuTR5A/p2p/${fixture.remotePeerId}`;
+    const directRecord = await signTransportBinding({
+      ...fixture.record.binding,
+      address_leases: [{
+        type: 'multiaddr',
+        address: directAddress,
+        expires_at: fixture.record.binding.expires_at
+      }]
+    }, fixture.privateKey);
+    (fixture.connection as any).remoteAddr = multiaddr(directAddress);
+    const adapter = new BrowserLibp2pPeerSessionAdapter(fixture.node, fixture.relayMultiaddr);
+    await adapter.start(() => {});
+    const manager = { attachExternalDataChannel(_fingerprint: string, channel: { activate?: () => void }) { channel.activate?.(); } } as unknown as PeerConnectionManager;
+
+    const channel = await adapter.connect(directRecord, fixture.fingerprint, manager);
+
+    expect((fixture.node.dial as any).mock.calls[0][0].toString()).toBe(directAddress);
+    expect(channel.readyState).toBe('open');
+    await adapter.stop();
+  });
+
+  it('does not dial a private WebRTC Direct address from a signed binding', async () => {
+    const fixture = await createFixture();
+    const privateAddress = `/ip4/192.168.1.20/udp/41000/webrtc-direct/certhash/uEiDGrRzwKcqCCi3SWug0XrsOlguVRtt73feASunzPuTR5A/p2p/${fixture.remotePeerId}`;
+    const privateRecord = await signTransportBinding({
+      ...fixture.record.binding,
+      address_leases: [{ type: 'multiaddr', address: privateAddress, expires_at: fixture.record.binding.expires_at }]
+    }, fixture.privateKey);
+    const adapter = new BrowserLibp2pPeerSessionAdapter(fixture.node, fixture.relayMultiaddr);
+    await adapter.start(() => {});
+    const manager = { attachExternalDataChannel(_fingerprint: string, channel: { activate?: () => void }) { channel.activate?.(); } } as unknown as PeerConnectionManager;
+
+    await expect(adapter.connect(privateRecord, fixture.fingerprint, manager))
+      .rejects.toThrow('Transport binding has no active WebRTC Direct or configured-relay address');
+    expect(fixture.node.dial).not.toHaveBeenCalled();
+    await adapter.stop();
+  });
+
+  it('clears a closed session and permits a fresh direct session to reconnect', async () => {
+    const fixture = await createFixture();
+    const secondStream = new FakeStream();
+    (fixture.connection.newStream as any)
+      .mockImplementationOnce(async () => fixture.stream)
+      .mockImplementationOnce(async () => secondStream);
+    const adapter = new BrowserLibp2pPeerSessionAdapter(fixture.node, fixture.relayMultiaddr);
+    await adapter.start(() => {});
+    const manager = {
+      attachExternalDataChannel(_fingerprint: string, channel: { activate?: () => void }) { channel.activate?.(); }
+    } as unknown as PeerConnectionManager;
+
+    const first = await adapter.connect(fixture.record, fixture.fingerprint, manager);
+    expect(adapter.activeSessionCount).toBe(1);
+    first.close();
+    expect(adapter.activeSessionCount).toBe(0);
+
+    const second = await adapter.connect(fixture.record, fixture.fingerprint, manager);
+    expect(adapter.activeSessionCount).toBe(1);
+    expect(fixture.node.dial).toHaveBeenCalledTimes(2);
+    second.close();
+    expect(adapter.activeSessionCount).toBe(0);
+    await adapter.stop();
+  });
+
+  it('releases the pending-peer reservation after a dial timeout so a later retry can succeed', async () => {
+    const fixture = await createFixture();
+    const dial = vi.fn((_address: unknown, options: { signal: AbortSignal }) => new Promise<Connection>((_resolve, reject) => {
+      options.signal.addEventListener('abort', () => reject(new Error('simulated dial timeout')), { once: true });
+    }));
+    (fixture.node as any).dial = dial;
+    const adapter = new BrowserLibp2pPeerSessionAdapter(fixture.node, fixture.relayMultiaddr, { dialTimeoutMs: 5 });
+    await adapter.start(() => {});
+    const manager = {
+      attachExternalDataChannel(_fingerprint: string, channel: { activate?: () => void }) { channel.activate?.(); }
+    } as unknown as PeerConnectionManager;
+
+    await expect(adapter.connect(fixture.record, fixture.fingerprint, manager))
+      .rejects.toThrow('simulated dial timeout');
+    expect(adapter.activeSessionCount).toBe(0);
+
+    dial.mockImplementationOnce(async () => fixture.connection);
+    const channel = await adapter.connect(fixture.record, fixture.fingerprint, manager);
+    expect(adapter.activeSessionCount).toBe(1);
+    channel.close();
+    await adapter.stop();
+  });
+
+  it('rejects a binding for another Mycelium identity before dialing', async () => {
+    const fixture = await createFixture();
+    const adapter = new BrowserLibp2pPeerSessionAdapter(fixture.node, fixture.relayMultiaddr);
+    await adapter.start(() => {});
+
+    await expect(adapter.connect(fixture.record, '00:00:00:00:00:00:00:00', {
+      attachExternalDataChannel() {}
+    } as unknown as PeerConnectionManager)).rejects.toThrow(/expected Mycelium identity/);
+
+    expect(fixture.node.dial).not.toHaveBeenCalled();
+    await adapter.stop();
+  });
+
+  it('rejects relay-only or limited connections before opening an application stream', async () => {
+    const fixture = await createFixture();
+    (fixture.connection as any).direct = false;
+    (fixture.connection as any).remoteAddr = multiaddr(
+      '/dns4/relay.example.test/tcp/9443/tls/ws/p2p-circuit/p2p/' + fixture.remotePeerId
+    );
+    const adapter = new BrowserLibp2pPeerSessionAdapter(fixture.node, fixture.relayMultiaddr);
+    await adapter.start(() => {});
+
+    await expect(adapter.connect(fixture.record, fixture.fingerprint, {
+      attachExternalDataChannel() {}
+    } as unknown as PeerConnectionManager)).rejects.toThrow(/unlimited direct connection/);
+
+    expect(fixture.connection.newStream).not.toHaveBeenCalled();
+    expect(fixture.connection.close).toHaveBeenCalledOnce();
+    await adapter.stop();
+  });
+
+  it('enforces deterministic dialing so both peers cannot create crossed duplicate sessions', async () => {
+    const fixture = await createFixture('zzzz-local-peer');
+    const adapter = new BrowserLibp2pPeerSessionAdapter(fixture.node, fixture.relayMultiaddr);
+    await adapter.start(() => {});
+
+    expect(adapter.shouldInitiate(fixture.remotePeerId)).toBe(false);
+    await expect(adapter.connect(fixture.record, fixture.fingerprint, {
+      attachExternalDataChannel() {}
+    } as unknown as PeerConnectionManager)).rejects.toThrow(/designated dialer/);
+    expect(fixture.node.dial).not.toHaveBeenCalled();
+    await adapter.stop();
+  });
+
+  it('elects the browser as dialer for a remote WebRTC Direct listener regardless of Peer ID ordering', async () => {
+    const fixture = await createFixture('zzzz-local-peer');
+    const adapter = new BrowserLibp2pPeerSessionAdapter(fixture.node, fixture.relayMultiaddr);
+
+    expect(adapter.shouldInitiate(fixture.remotePeerId)).toBe(false);
+    expect(adapter.shouldInitiate(fixture.remotePeerId, true)).toBe(true);
+  });
+
+  it('accepts only direct inbound streams and tracks their lifetime', async () => {
+    const fixture = await createFixture();
+    const adapter = new BrowserLibp2pPeerSessionAdapter(fixture.node, fixture.relayMultiaddr);
+    const incoming = vi.fn(async (_peerId: string, channel: { activate: () => void }) => channel.activate());
+    await adapter.start(incoming);
+
+    const handler = fixture.getIncomingHandler();
+    expect(handler).toBeDefined();
+    await handler!(fixture.stream as unknown as Stream, fixture.connection);
+    expect(incoming).toHaveBeenCalledOnce();
+    expect(incoming.mock.calls[0][0]).toBe(fixture.remotePeerId);
+    expect(adapter.activeSessionCount).toBe(1);
+
+    await adapter.stop();
+    expect(fixture.node.unhandle).toHaveBeenCalledOnce();
+    expect(fixture.stream.abort).toHaveBeenCalledOnce();
+    expect(adapter.activeSessionCount).toBe(0);
+  });
+
+  it('rejects inbound relayed connections', async () => {
+    const fixture = await createFixture();
+    (fixture.connection as any).direct = false;
+    const adapter = new BrowserLibp2pPeerSessionAdapter(fixture.node, fixture.relayMultiaddr);
+    const incoming = vi.fn();
+    await adapter.start(incoming);
+
+    await fixture.getIncomingHandler()!(fixture.stream as unknown as Stream, fixture.connection);
+    expect(incoming).not.toHaveBeenCalled();
+    expect(fixture.stream.abort).toHaveBeenCalledOnce();
+    expect(fixture.connection.close).toHaveBeenCalledOnce();
+    await adapter.stop();
+  });
+});

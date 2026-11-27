@@ -24,6 +24,11 @@ class FakeDataChannel {
     this.onclose?.();
   });
 
+  activate() {
+    this.readyState = 'open';
+    this.onopen?.();
+  }
+
   constructor(id: number) {
     this.id = id;
   }
@@ -120,8 +125,10 @@ function createManager(options: {
   packetSigner?: PacketSigner;
   onIdentityProfileRequest?: (peerId: string, requestId: string) => void;
   onIdentityProfileResponse?: (peerId: string, requestId: string, object: unknown) => void;
+  externalTransport?: boolean;
   onObject?: (peerId: string, object: DistributedObject) => void;
   onObjectsBatch?: (peerId: string, objects: DistributedObject[], page?: FeedPageMetadata) => void;
+  onObjectPacket?: (peerId: string, packet: ObjectPacket) => void;
 } = {}) {
   return new PeerConnectionManager(
     options.localId ?? 'peer-a',
@@ -140,9 +147,10 @@ function createManager(options: {
     options.packetSigner,
     options.localCapabilities ?? ['profiles', 'posts', 'messages', 'relay-v1'],
     undefined,
-    undefined,
+    options.onObjectPacket,
     options.onIdentityProfileRequest,
-    options.onIdentityProfileResponse
+    options.onIdentityProfileResponse,
+    { externalTransport: options.externalTransport }
   );
 }
 
@@ -182,6 +190,93 @@ function helloPacket(payload: Record<string, unknown>, sender = 'peer-b', recipi
 function receivePacket(channel: FakeDataChannel, packet: MyceliumPacket) {
   channel.onmessage?.({ data: JSON.stringify(packet) } as MessageEvent);
 }
+
+describe('external peer data-channel mode', () => {
+  it('routes all object packet types through an external transport without creating an RTCPeerConnection', () => {
+    const receivedObjects: DistributedObject[] = [];
+    const receivedBatches: DistributedObject[][] = [];
+    const receivedPackets: ObjectPacket[] = [];
+    const manager = createManager({
+      externalTransport: true,
+      onObject: (_peerId: string, object: DistributedObject) => receivedObjects.push(object),
+      onObjectsBatch: (_peerId: string, objects: DistributedObject[]) => receivedBatches.push(objects),
+      onObjectPacket: (_peerId: string, packet: ObjectPacket) => receivedPackets.push(packet),
+    });
+
+    expect(FakePeerConnection.instances).toHaveLength(0);
+    expect(manager.getDataChannelState()).toBe('connecting');
+    expect(manager.isNegotiating()).toBe(true);
+    expect(manager.needsReplacement()).toBe(false);
+    expect(manager.isUnused()).toBe(false);
+
+    const channel = new FakeDataChannel(700);
+    manager.attachExternalDataChannel('peer-b', channel);
+    expect(channel.readyState).toBe('open');
+    expect(manager.isDataChannelOpen()).toBe(true);
+    expect(manager.isNegotiating()).toBe(false);
+    expect(manager.getDataChannelState()).toBe('open');
+
+    receivePacket(channel, helloPacket({ nickname: 'Peer B', capabilities: ['posts', 'profiles'] }));
+    expect(manager.supportsCapability('posts')).toBe(true);
+
+    const object: DistributedObject = {
+      object_id: 'a'.repeat(64),
+      object_type: 'mycelium.post',
+      author: 'peer-b',
+      created_at: new Date().toISOString(),
+      payload: { content: 'external transport object' },
+      signature: 'object-signature',
+      replication_policy: {}
+    };
+    const basePacket = {
+      protocol: 'mycelium' as const,
+      version: 1 as const,
+      timestamp: new Date().toISOString(),
+      sender: 'peer-a',
+      recipient: 'peer-b',
+      signature: 'packet-signature'
+    };
+    const outboundPackets: ObjectPacket[] = [
+      { ...basePacket, id: 'object-store-via-libp2p', type: 'OBJECT_STORE', payload: { object } },
+      { ...basePacket, id: 'object-batch-via-libp2p', type: 'OBJECT_BATCH', payload: { objects: [object] } },
+      { ...basePacket, id: 'find-via-libp2p', type: 'FIND', payload: { query_id: 'q1' } },
+      { ...basePacket, id: 'find-response-via-libp2p', type: 'FIND_RESPONSE', payload: { requestId: 'q1', objects: [object] } }
+    ] as unknown as ObjectPacket[];
+    outboundPackets.forEach((packet) => manager.sendObjectPacket(packet));
+    expect(channel.send).toHaveBeenCalledTimes(outboundPackets.length);
+    expect(channel.send.mock.calls.slice(-outboundPackets.length).map(([raw]) => JSON.parse(raw as string).type))
+      .toEqual(['OBJECT_STORE', 'OBJECT_BATCH', 'FIND', 'FIND_RESPONSE']);
+
+    const inboundPackets = outboundPackets.map((packet, index) => ({
+      ...packet,
+      id: `inbound-${index}`,
+      sender: 'peer-b',
+      recipient: 'peer-a'
+    })) as unknown as MyceliumPacket[];
+    inboundPackets.forEach((packet) => receivePacket(channel, packet));
+    expect(receivedObjects).toEqual([object]);
+    expect(receivedBatches).toEqual([[object]]);
+    expect(receivedPackets.map((packet) => packet.type)).toEqual(['FIND', 'FIND_RESPONSE']);
+
+    const socket = fakeSocket();
+    void manager.createOffer('peer-b', socket);
+    void manager.handleSignal(signal('offer'), socket);
+    expect(FakePeerConnection.instances).toHaveLength(0);
+
+    manager.closeConnection();
+    expect(channel.close).toHaveBeenCalledOnce();
+    expect(manager.needsReplacement()).toBe(true);
+  });
+
+  it('rejects attaching an external channel to the normal WebRTC manager', () => {
+    const manager = createManager();
+    const channel = new FakeDataChannel(701);
+    expect(() => manager.attachExternalDataChannel('peer-b', channel)).toThrow(
+      'External data channels require external transport mode'
+    );
+    manager.closeConnection();
+  });
+});
 
 describe('signed identity profile exchange', () => {
   it('correlates one request per connection and permits a retry after reconnection', async () => {

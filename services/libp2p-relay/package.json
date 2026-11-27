@@ -1,0 +1,24 @@
+{
+  "name": "mycelium-libp2p-relay",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "scripts": {
+    "start": "node server.mjs",
+    "test": "node --test server.node-test.mjs"
+  },
+  "dependencies": {
+    "@libp2p/circuit-relay-v2": "4.2.18",
+    "@libp2p/crypto": "5.2.0",
+    "@libp2p/identify": "4.1.19",
+    "@libp2p/noise": "17.0.7",
+    "@libp2p/peer-id": "6.0.18",
+    "@libp2p/websockets": "10.1.26",
+    "@libp2p/yamux": "8.0.8",
+    "@multiformats/multiaddr": "13.0.3",
+    "libp2p": "3.5.1"
+  }
+}

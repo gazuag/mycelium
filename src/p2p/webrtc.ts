@@ -55,9 +55,36 @@ const OFFER_RECOVERY_TIMEOUT_MS = 10000;
 let nextManagerId = 1;
 let nextConnectionId = 1;
 
+export interface PeerDataChannel {
+  label: string;
+  id: number | null;
+  readyState: RTCDataChannelState;
+  onopen: RTCDataChannel['onopen'];
+  onclose: RTCDataChannel['onclose'];
+  onmessage: RTCDataChannel['onmessage'];
+  send(data: string): void;
+  close(): void;
+  activate?: () => void;
+}
+
+export interface PeerConnectionManagerOptions {
+  externalTransport?: boolean;
+}
+
+function createInertPeerConnection(): RTCPeerConnection {
+  return {
+    connectionState: 'connected',
+    iceConnectionState: 'connected',
+    iceGatheringState: 'complete',
+    signalingState: 'stable',
+    sctp: null,
+    close: () => {}
+  } as unknown as RTCPeerConnection;
+}
+
 export class PeerConnectionManager {
   private peerConnection: RTCPeerConnection;
-  private dataChannel: RTCDataChannel | null = null;
+  private dataChannel: PeerDataChannel | null = null;
   private localId: string;
   private remoteId: string | null = null;
   private pendingIceCandidates: Array<{ negotiationId: string; candidate: RTCIceCandidateInit | null }> = [];
@@ -93,6 +120,7 @@ export class PeerConnectionManager {
   private localDescriptionSignalPending = false;
   private pendingLocalIceSignals: PeerSignalMessage[] = [];
   private destroyed = false;
+  private readonly externalTransport: boolean;
   private awaitingIncomingChannel = false;
   private offerRecoveryTimerId: ReturnType<typeof globalThis.setTimeout> | null = null;
   private pendingIdentityProfileRequestId: string | null = null;
@@ -116,7 +144,8 @@ export class PeerConnectionManager {
     softwareVersion = 'mycelium-web/0.1',
     onObjectPacket?: (peerId: string, packet: ObjectPacket) => void,
     onIdentityProfileRequest: (peerId: string, requestId: string) => void = () => {},
-    onIdentityProfileResponse: (peerId: string, requestId: string, object: unknown) => void = () => {}
+    onIdentityProfileResponse: (peerId: string, requestId: string, object: unknown) => void = () => {},
+    options: PeerConnectionManagerOptions = {}
   ) {
     this.localId = localId;
     this.onState = onState;
@@ -135,7 +164,28 @@ export class PeerConnectionManager {
     this.onObjectPacket = onObjectPacket;
     this.capabilities = capabilities;
     this.softwareVersion = softwareVersion;
-    this.peerConnection = this.createConnection();
+    this.externalTransport = options.externalTransport === true;
+    if (this.externalTransport) {
+      this.localConnectionId = `libp2p-${nextConnectionId++}`;
+      this.connectionCreatedAt = Date.now();
+      this.peerConnection = createInertPeerConnection();
+    } else {
+      this.peerConnection = this.createConnection();
+    }
+  }
+
+  public attachExternalDataChannel(remoteId: string, channel: PeerDataChannel) {
+    if (!this.externalTransport) throw new Error('External data channels require external transport mode');
+    if (this.destroyed) {
+      channel.close();
+      return;
+    }
+    if (!remoteId || remoteId === this.localId) throw new Error('Invalid remote peer ID');
+    if (this.dataChannel && this.dataChannel !== channel) this.dataChannel.close();
+    this.remoteId = remoteId;
+    this.awaitingIncomingChannel = false;
+    this.attachDataChannel(channel);
+    channel.activate?.();
   }
 
   private createConnection() {
@@ -266,7 +316,7 @@ export class PeerConnectionManager {
     }
   }
 
-  private attachDataChannel(channel: RTCDataChannel) {
+  private attachDataChannel(channel: PeerDataChannel) {
     const peerId = this.remoteId ?? '<unknown>';
     this.onEvent(peerId, `${this.connectionLabel()} data channel attached label=${channel.label} id=${channel.id ?? '<unknown>'}`);
     this.clearIdentityProfileRequest(false);
@@ -280,6 +330,7 @@ export class PeerConnectionManager {
       }
       this.onEvent(peerId, `${this.connectionLabel()} Data channel opened label=${channel.label} id=${channel.id ?? '<unknown>'}`);
       this.clearOfferRecoveryTimer();
+      this.connectionEstablishedAt = Date.now();
       this.onState(peerId, 'connected');
       this.sendHello();
       void this.sendPacket('PROFILE_REQUEST', {});
@@ -429,7 +480,7 @@ export class PeerConnectionManager {
   }
 
   public getDataChannelState() {
-    return this.dataChannel?.readyState ?? 'missing';
+    return this.dataChannel?.readyState ?? (this.externalTransport && !this.destroyed ? 'connecting' : 'missing');
   }
 
   public getConnectionId() {
@@ -445,6 +496,9 @@ export class PeerConnectionManager {
   }
 
   public isNegotiating() {
+    if (this.externalTransport) {
+      return !this.destroyed && (this.dataChannel === null || this.dataChannel.readyState === 'connecting');
+    }
     return this.makingOffer
       || this.peerConnection.signalingState === 'have-local-offer'
       || this.peerConnection.signalingState === 'have-remote-offer'
@@ -454,6 +508,9 @@ export class PeerConnectionManager {
   }
 
   public needsReplacement() {
+    if (this.externalTransport) {
+      return this.destroyed || this.dataChannel?.readyState === 'closed';
+    }
     return this.destroyed
       || this.peerConnection.connectionState === 'failed'
       || this.peerConnection.connectionState === 'closed'
@@ -462,6 +519,7 @@ export class PeerConnectionManager {
   }
 
   public isUnused() {
+    if (this.externalTransport) return false;
     return !this.destroyed
       && this.peerConnection.connectionState === 'new'
       && this.peerConnection.signalingState === 'stable'
@@ -602,6 +660,11 @@ export class PeerConnectionManager {
   }
 
   public async createOffer(remoteId: string, signallingSocket: WebSocket) {
+    if (this.externalTransport) {
+      this.remoteId = remoteId;
+      this.onEvent(remoteId, 'libp2p peer session owns this connection; skipping WebRTC offer');
+      return;
+    }
     this.signallingSocket = signallingSocket;
     this.onEvent(remoteId, `${this.connectionLabel()} createOffer called state=${this.peerConnection.connectionState} signaling=${this.peerConnection.signalingState} channel=${this.dataChannel?.label ?? '<none>'}:${this.dataChannel?.id ?? '<none>'}`);
     this.onEvent(remoteId, `${this.connectionLabel()} offer/reconnect inspection replacing=${this.needsReplacement()} negotiating=${this.isNegotiating()} ice=${this.peerConnection.iceConnectionState}`);
@@ -710,6 +773,7 @@ export class PeerConnectionManager {
   }
 
   public handleSignal(message: PeerSignalMessage, signallingSocket: WebSocket) {
+    if (this.externalTransport) return Promise.resolve();
     this.signallingSocket = signallingSocket;
     const queued = this.signalProcessing.then(() => this.processSignal(message, signallingSocket));
     this.signalProcessing = queued.catch(() => undefined);

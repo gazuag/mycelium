@@ -22,8 +22,10 @@ import websockets
 from websockets.server import WebSocketServerProtocol
 
 from protocol import PEER_ID_PATTERN, validate_encrypted_signal_message, validate_signal_message
+from transport_binding import Registry as TransportBindingRegistry
+from transport_binding import handle_request as process_transport_binding_request
 
-logging.basicConfig(level=logging.INFO, format='[%(asctime)s] %(message)s')
+logging.basicConfig(level=getattr(logging, os.environ.get('MYCELIUM_LOG_LEVEL', 'WARNING').upper(), logging.WARNING), format='[%(asctime)s] %(message)s')
 
 def normalize_client_id(value: Optional[str]) -> Optional[str]:
     if not isinstance(value, str):
@@ -44,6 +46,13 @@ MAX_IDENTITY_PROFILE_SIZE = int(os.environ.get('MAX_IDENTITY_PROFILE_SIZE', '102
 MAX_DISCOVERY_BATCH_SIZE = int(os.environ.get('MAX_DISCOVERY_BATCH_SIZE', '50'))
 SIGNAL_QUEUE_TTL_SECONDS = int(os.environ.get('SIGNAL_QUEUE_TTL_SECONDS', '60'))
 MAX_QUEUED_SIGNALS_PER_CLIENT = int(os.environ.get('MAX_QUEUED_SIGNALS_PER_CLIENT', '32'))
+TRANSPORT_BINDING_NAMESPACE = os.environ.get('TRANSPORT_BINDING_NAMESPACE', 'mycelium:mainnet')
+TRANSPORT_BINDING_REQUESTS_PER_MINUTE = int(os.environ.get('TRANSPORT_BINDING_REQUESTS_PER_MINUTE', '600'))
+TRANSPORT_BINDING_PUBLISHES_PER_MINUTE = int(os.environ.get('TRANSPORT_BINDING_PUBLISHES_PER_MINUTE', '10'))
+TRANSPORT_BINDING_RATE_WINDOW_SECONDS = 60
+MAX_TRANSPORT_BINDING_RATE_BUCKETS = 20_000
+_transport_binding_rate_buckets = {}
+_transport_binding_rate_cleanup_at = 0.0
 SERVER_DIRECTORY = Path(__file__).resolve().parent
 DB_PATH = (
     Path(os.environ['DISCOVERY_DB_PATH'])
@@ -187,6 +196,51 @@ def _ensure_discovery_profiles_table(conn: sqlite3.Connection) -> None:
 
 
 DB_CONN = init_db()
+TRANSPORT_BINDINGS = TransportBindingRegistry(DB_PATH, allowed_namespace=TRANSPORT_BINDING_NAMESPACE)
+
+
+def allow_transport_binding_request(websocket, *, publish: bool) -> bool:
+    global _transport_binding_rate_cleanup_at
+    now = time.monotonic()
+    if now >= _transport_binding_rate_cleanup_at:
+        for key, bucket in list(_transport_binding_rate_buckets.items()):
+            if now - bucket[0] >= TRANSPORT_BINDING_RATE_WINDOW_SECONDS:
+                del _transport_binding_rate_buckets[key]
+        _transport_binding_rate_cleanup_at = now + TRANSPORT_BINDING_RATE_WINDOW_SECONDS
+
+    remote = getattr(websocket, 'remote_address', None)
+    rate_key = str(remote[0]) if isinstance(remote, (tuple, list)) and remote else f'connection:{id(websocket)}'
+    bucket = _transport_binding_rate_buckets.get(rate_key)
+    if bucket is None:
+        if len(_transport_binding_rate_buckets) >= MAX_TRANSPORT_BINDING_RATE_BUCKETS:
+            return False
+        bucket = (now, 0, 0)
+    elif now - bucket[0] >= TRANSPORT_BINDING_RATE_WINDOW_SECONDS:
+        bucket = (now, 0, 0)
+
+    window_started, request_count, publish_count = bucket
+    if request_count >= TRANSPORT_BINDING_REQUESTS_PER_MINUTE:
+        return False
+    if publish and publish_count >= TRANSPORT_BINDING_PUBLISHES_PER_MINUTE:
+        return False
+    _transport_binding_rate_buckets[rate_key] = (
+        window_started,
+        request_count + 1,
+        publish_count + (1 if publish else 0),
+    )
+    return True
+
+
+async def prune_transport_bindings() -> None:
+    while True:
+        await asyncio.sleep(60 * 60)
+        try:
+            removed = await asyncio.to_thread(TRANSPORT_BINDINGS.prune_expired)
+            if removed:
+                logging.info('Pruned %d expired transport bindings', removed)
+        except Exception:
+            logging.exception('Failed to prune expired transport bindings')
+
 
 async def prune_discovery_posts() -> None:
     cursor = DB_CONN.cursor()
@@ -575,6 +629,11 @@ async def handle_discovery_publish(message: dict) -> None:
     logging.info('Stored discovery object %s from %s tags=%s', object_id, author, tags)
 
 
+async def handle_transport_binding_request(message: dict, websocket: WebSocketServerProtocol) -> None:
+    result = process_transport_binding_request(TRANSPORT_BINDINGS, message)
+    await websocket.send(json.dumps(result, ensure_ascii=False, separators=(',', ':')))
+
+
 def _identity_profile_version_key(profile: dict) -> Tuple[float, str]:
     created_at = profile.get('created_at')
     timestamp = float('-inf')
@@ -942,6 +1001,23 @@ async def handle_client(websocket: WebSocketServerProtocol) -> None:
                     await handle_popular_peers_get(message, websocket)
                     continue
 
+            if msg_type in {'TRANSPORT_BINDING_PUBLISH', 'TRANSPORT_BINDING_GET'}:
+                is_publish = msg_type == 'TRANSPORT_BINDING_PUBLISH'
+                if not allow_transport_binding_request(websocket, publish=is_publish):
+                    request_id = message.get('request_id') if isinstance(message, dict) else None
+                    await websocket.send(json.dumps({
+                        'type': 'TRANSPORT_BINDING_RESULT',
+                        'request_id': request_id if isinstance(request_id, str) else None,
+                        'ok': False,
+                        'error': {
+                            'code': 'RATE_LIMITED',
+                            'message': 'Transport-binding request rate limit exceeded'
+                        }
+                    }, separators=(',', ':')))
+                    continue
+                await handle_transport_binding_request(message, websocket)
+                continue
+
             logging.warning('Unsupported message type: %s', msg_type)
     except websockets.ConnectionClosed:
         pass
@@ -956,6 +1032,9 @@ async def websocket_handler(websocket: WebSocketServerProtocol, path: Optional[s
 
 async def main() -> None:
     logging.info('Starting discovery database at %s', DB_PATH)
+    removed_bindings = TRANSPORT_BINDINGS.prune_expired()
+    if removed_bindings:
+        logging.info('Pruned %d expired transport bindings at startup', removed_bindings)
 
     if not TLS_CERT_PATH or not TLS_KEY_PATH:
         raise RuntimeError('TLS_CERT_PATH and TLS_KEY_PATH must be set before starting the secure signalling server.')
@@ -966,6 +1045,7 @@ async def main() -> None:
 
     wss_server = await websockets.serve(websocket_handler, SIGNAL_HOST, SIGNAL_PORT, ssl=ssl_context)
     logging.info('Secure server started on wss://%s:%s (signalling + discovery)', SIGNAL_HOST, SIGNAL_PORT)
+    asyncio.create_task(prune_transport_bindings())
 
     await asyncio.Future()
 

@@ -412,6 +412,30 @@ class TestBootstrapPeer(unittest.IsolatedAsyncioTestCase):
         ):
             self.assertEqual(parse_args().bio, "Cache relay")
 
+    async def test_libp2p_transport_is_opt_in_and_requires_explicit_public_listener_settings(self) -> None:
+        with patch.dict(os.environ, {}, clear=True), patch("sys.argv", ["peer"]):
+            defaults = parse_args()
+        self.assertFalse(defaults.libp2p_enabled)
+        self.assertEqual(defaults.libp2p_listen_host, "127.0.0.1")
+        self.assertEqual(defaults.libp2p_port, 0)
+
+        with patch.dict(os.environ, {}, clear=True), patch("sys.argv", [
+            "peer", "--libp2p-enabled", "--libp2p-listen-host", "0.0.0.0",
+            "--libp2p-port", "41000", "--libp2p-advertise-ip", "8.8.8.8",
+        ]):
+            configured = parse_args()
+        self.assertTrue(configured.libp2p_enabled)
+        self.assertEqual(configured.libp2p_port, 41000)
+        self.assertEqual(configured.libp2p_advertise_ip, "8.8.8.8")
+
+        with patch.dict(os.environ, {}, clear=True), patch("sys.argv", [
+            "peer", "--libp2p-enabled", "--libp2p-advertise-ip", "192.168.1.20",
+            "--libp2p-port", "41000",
+        ]):
+            with self.assertRaises(SystemExit) as error:
+                parse_args()
+        self.assertEqual(error.exception.code, 2)
+
     async def test_follow_back_cli_defaults_and_explicit_overrides(self) -> None:
         with patch.dict(os.environ, {}, clear=True), patch("sys.argv", ["peer"]):
             social_args = parse_args()

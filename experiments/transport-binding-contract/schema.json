@@ -1,0 +1,113 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://mycelium.invalid/experiments/transport-binding-contract/v1/schema.json",
+  "title": "Mycelium Experimental Transport Binding Record",
+  "description": "Provisional Stage 2 experiment schema; not production policy.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["binding", "signature"],
+  "properties": {
+    "binding": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "domain",
+        "schema_version",
+        "network_namespace",
+        "mycelium_public_key",
+        "mycelium_fingerprint",
+        "peer_id",
+        "transport_key_type",
+        "revision",
+        "issued_at",
+        "expires_at",
+        "revoked",
+        "address_leases"
+      ],
+      "properties": {
+        "domain": { "const": "mycelium.transport-binding" },
+        "schema_version": { "const": 1 },
+        "network_namespace": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._:/-]*$"
+        },
+        "mycelium_public_key": {
+          "type": "string",
+          "minLength": 1,
+          "contentEncoding": "base64"
+        },
+        "mycelium_fingerprint": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{2}(:[0-9a-f]{2}){7}$"
+        },
+        "peer_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[A-Za-z0-9]+$"
+        },
+        "transport_key_type": {
+          "type": "string",
+          "pattern": "^libp2p-[a-z0-9-]+$"
+        },
+        "revision": { "type": "integer", "minimum": 0, "maximum": 9007199254740991 },
+        "issued_at": {
+          "type": "string",
+          "format": "date-time",
+          "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}Z$"
+        },
+        "expires_at": {
+          "type": "string",
+          "format": "date-time",
+          "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}Z$"
+        },
+        "revoked": { "type": "boolean" },
+        "address_leases": {
+          "type": "array",
+          "maxItems": 8,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["type", "address", "expires_at"],
+            "properties": {
+              "type": { "const": "multiaddr" },
+              "address": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 2048,
+                "pattern": "^/[!-~]+/p2p/[A-Za-z0-9]+$"
+              },
+              "expires_at": {
+                "type": "string",
+                "format": "date-time",
+                "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}Z$"
+              }
+            }
+          }
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": { "revoked": { "const": true } },
+            "required": ["revoked"]
+          },
+          "then": {
+            "properties": { "address_leases": { "maxItems": 0 } }
+          },
+          "else": {
+            "properties": { "address_leases": { "minItems": 1 } }
+          }
+        }
+      ]
+    },
+    "signature": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9+/]{86}==$",
+      "contentEncoding": "base64",
+      "description": "64-byte IEEE-P1363 ECDSA P-256/SHA-256 signature."
+    }
+  }
+}

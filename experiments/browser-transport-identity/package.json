@@ -1,0 +1,21 @@
+{
+  "name": "browser-transport-identity-experiment",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "scripts": {
+    "dev": "vite --host 127.0.0.1 --port 4179 --strictPort",
+    "test": "playwright test"
+  },
+  "dependencies": {
+    "@libp2p/crypto": "5.2.0",
+    "@libp2p/peer-id": "6.0.18"
+  },
+  "devDependencies": {
+    "@playwright/test": "1.61.1",
+    "vite": "6.4.6"
+  },
+  "engines": {
+    "node": ">=18.0.0"
+  }
+}

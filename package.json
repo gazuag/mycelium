@@ -1,7 +1,7 @@
 {
   "name": "mycelium-p2p-social",
   "private": true,
-  "version": "0.1.1",
+  "version": "0.1.2",
   "type": "module",
   "engines": {
     "node": ">=22.0.0"
@@ -19,6 +19,17 @@
     "setup-hooks": "git config core.hooksPath .githooks"
   },
   "dependencies": {
+    "@libp2p/circuit-relay-v2": "4.2.18",
+    "@libp2p/crypto": "5.2.0",
+    "@libp2p/identify": "4.1.19",
+    "@libp2p/noise": "17.0.7",
+    "@libp2p/peer-id": "6.0.18",
+    "@libp2p/webrtc": "7.0.2",
+    "@libp2p/websockets": "10.1.26",
+    "@libp2p/yamux": "8.0.8",
+    "@multiformats/multiaddr": "13.0.3",
+    "@multiformats/multiaddr-matcher": "3.0.2",
+    "libp2p": "3.5.1",
     "marked": "^15.0.12",
     "qrcode": "^1.5.4",
     "react": "^18.3.1",

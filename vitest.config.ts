@@ -11,6 +11,8 @@ export default defineConfig({
       '**/.{idea,git,cache}/**',
       '**/playwright-report/**',
       '**/test-results/**',
+      '**/*-poc/**',
+      'experiments/**',
       'src/integration/**'
     ]
   }

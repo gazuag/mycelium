@@ -1,0 +1,18 @@
+[Unit]
+Description=Mycelium libp2p Circuit Relay v2 helper
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/home/ig/mycelium-libp2p-relay
+EnvironmentFile=/home/ig/.config/mycelium-libp2p-relay.env
+ExecStart=/home/ig/.local/opt/node-v22.23.4-linux-x64/bin/node /home/ig/mycelium-libp2p-relay/server.mjs
+Restart=on-failure
+RestartSec=5
+UMask=0077
+NoNewPrivileges=true
+LimitNOFILE=4096
+
+[Install]
+WantedBy=default.target

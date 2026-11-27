@@ -1,0 +1,58 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Browser-to-browser libp2p direct POC</title>
+    <style>
+      :root { color-scheme: light dark; font: 16px/1.5 system-ui, sans-serif; }
+      body { max-width: 860px; margin: 2rem auto; padding: 0 1rem; }
+      h1 { line-height: 1.15; }
+      section { border: 1px solid #8886; border-radius: 8px; padding: 1rem; margin: 1rem 0; }
+      label { display: block; font-weight: 600; margin: .7rem 0 .25rem; }
+      input, textarea, button { box-sizing: border-box; font: inherit; max-width: 100%; }
+      input, textarea { width: 100%; padding: .55rem; }
+      textarea { min-height: 5rem; resize: vertical; }
+      button { margin: .7rem .4rem .1rem 0; padding: .45rem .8rem; }
+      pre { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 22rem; overflow: auto; }
+      .muted { opacity: .8; }
+      .warning { color: #b54708; font-weight: 700; }
+    </style>
+  </head>
+  <body>
+    <h1>Browser-to-browser libp2p direct POC</h1>
+    <p class="muted">Circuit Relay v2 is used only for signaling. Application streams require a direct libp2p connection and verified non-relay ICE candidates.</p>
+    <p id="ice-mode" class="warning" hidden></p>
+
+    <section>
+      <h2>This browser peer</h2>
+      <button id="start-peer">Start browser peer</button>
+      <button id="stop-peer" disabled>Stop browser peer</button>
+      <label for="relay-address">Relay WebSocket multiaddr</label>
+      <input id="relay-address" placeholder="/ip4/127.0.0.1/tcp/9090/ws/p2p/…" />
+      <button id="connect-relay" disabled>Connect to relay and advertise</button>
+      <label for="peer-id">Peer ID</label>
+      <input id="peer-id" readonly />
+      <label for="own-address">Advertised WebRTC multiaddr</label>
+      <textarea id="own-address" readonly></textarea>
+      <button id="copy-address" disabled>Copy advertised address</button>
+    </section>
+
+    <section>
+      <h2>Connect to another browser</h2>
+      <label for="target-address">Paste the other browser's full advertised address</label>
+      <textarea id="target-address" placeholder="/ip4/…/p2p-circuit/webrtc/p2p/…"></textarea>
+      <label for="message">Echo payload (maximum 1 KiB)</label>
+      <input id="message" value="hello from this browser" maxlength="1024" />
+      <button id="send-message" disabled>Dial direct and exchange echo</button>
+      <button id="negative-test" disabled>Test relay-only guard (disconnects current peer)</button>
+    </section>
+
+    <section>
+      <h2>Diagnostics</h2>
+      <pre id="diagnostics" aria-live="polite"></pre>
+    </section>
+    <script src="/rtc-bootstrap.js"></script>
+    <script type="module" src="/browser/main.js"></script>
+  </body>
+</html>

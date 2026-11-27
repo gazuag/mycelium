@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { webcrypto } from 'node:crypto';
 import fixture from '../../tests/fixtures/network-contract.json';
 import {
   connectToSignalling,
@@ -6,8 +7,10 @@ import {
   resolveOnlinePeerList,
   resolveSignalServerUrl
 } from './signalling';
+import { getTransportBindings } from '../services/transport-binding-discovery';
 
 const DEFAULT_SIGNAL_URL = 'wss://discover.unfilter.ing:8443';
+Object.defineProperty(globalThis, 'crypto', { value: webcrypto, configurable: true });
 
 afterEach(() => {
   vi.restoreAllMocks();
@@ -61,7 +64,7 @@ describe('online peer-list signalling', () => {
           static readonly OPEN = 1;
           readonly send = vi.fn();
           readonly url: string;
-          readyState = StubWebSocket.OPEN;
+          readyState = 1;
 
           constructor(url: string) {
             super();
@@ -85,6 +88,7 @@ describe('online peer-list signalling', () => {
         expect(warning).toHaveBeenCalledWith('Ignoring unencrypted peer signalling message');
       });
     });
+
     expect(resolveOnlinePeerList({
       type: 'peer-list',
       peers: ['online-peer'],
@@ -104,5 +108,39 @@ describe('online peer-list signalling', () => {
 
     await expect(requestOnlinePeerList(socket, 'local-peer'))
       .rejects.toThrow('WebSocket not open');
+  });
+});
+
+describe('transport-binding signalling routing', () => {
+  it('delivers TRANSPORT_BINDING_RESULT to the pending discovery request', async () => {
+    class StubWebSocket extends EventTarget {
+      static readonly OPEN = 1;
+      readonly send = vi.fn();
+      readonly url: string;
+      readyState = StubWebSocket.OPEN;
+
+      constructor(url: string) {
+        super();
+        this.url = url;
+      }
+    }
+
+    vi.stubGlobal('WebSocket', StubWebSocket);
+    const onMessage = vi.fn();
+    const socket = connectToSignalling('00:00:00:00:00:00:00:01', onMessage) as unknown as StubWebSocket;
+    const pending = getTransportBindings(socket as unknown as WebSocket, 'mycelium:testnet', '00:00:00:00:00:00:00:01');
+    const request = JSON.parse(socket.send.mock.calls[0][0]);
+
+    socket.dispatchEvent(new MessageEvent('message', {
+      data: JSON.stringify({
+        type: 'TRANSPORT_BINDING_RESULT',
+        request_id: request.request_id,
+        ok: true,
+        records: []
+      })
+    }));
+
+    await expect(pending).resolves.toEqual([]);
+    expect(onMessage).not.toHaveBeenCalled();
   });
 });

@@ -52,15 +52,15 @@ describe('local topology observations', () => {
     await recordValidatedObjectSupply(SESSION_PEER, 'a'.repeat(64), 'author-public-key', now);
 
     const before = {
-      connections: await loadConnectionObservations(),
-      findForwarding: await loadFindForwardingObservations(),
-      objectSupply: await loadObjectSupplyObservations()
+      connections: await loadConnectionObservations(now + 1),
+      findForwarding: await loadFindForwardingObservations(now + 1),
+      objectSupply: await loadObjectSupplyObservations(now + 1)
     };
     const exported = await exportLocalObservations(now + 1);
     const after = {
-      connections: await loadConnectionObservations(),
-      findForwarding: await loadFindForwardingObservations(),
-      objectSupply: await loadObjectSupplyObservations()
+      connections: await loadConnectionObservations(now + 1),
+      findForwarding: await loadFindForwardingObservations(now + 1),
+      objectSupply: await loadObjectSupplyObservations(now + 1)
     };
 
     expect(exported).toMatchObject({

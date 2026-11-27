@@ -1,0 +1,48 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="referrer" content="no-referrer" />
+    <title>Browser transport identity experiment</title>
+  </head>
+  <body>
+    <main>
+      <h1>Browser transport identity persistence</h1>
+      <p class="notice">
+        Isolated Stage 2 experiment. Identities and the address fixture are synthetic;
+        the address is non-dialable and is not a production endpoint.
+      </p>
+
+      <section aria-labelledby="mycelium-heading">
+        <h2 id="mycelium-heading">Mycelium test identity (P-256)</h2>
+        <p>This separate test identity signs the transport binding.</p>
+        <dl>
+          <dt>Fingerprint</dt>
+          <dd data-testid="mycelium-fingerprint">Generating…</dd>
+        </dl>
+      </section>
+
+      <section aria-labelledby="transport-heading">
+        <h2 id="transport-heading">Transport identity (libp2p Ed25519)</h2>
+        <p>This key is distinct from the Mycelium P-256 signing identity.</p>
+        <dl>
+          <dt>Peer ID</dt>
+          <dd data-testid="peer-id">Generating…</dd>
+          <dt>Binding revision</dt>
+          <dd data-testid="binding-revision">—</dd>
+          <dt>Binding verification</dt>
+          <dd data-testid="binding-status">Waiting…</dd>
+          <dt>Synthetic, non-dialable address</dt>
+          <dd data-testid="fixture-address">—</dd>
+        </dl>
+      </section>
+
+      <button type="button" data-testid="rotate-transport" disabled>
+        Rotate transport identity (test only)
+      </button>
+      <p role="status" aria-live="polite" data-testid="app-status">Setting up…</p>
+    </main>
+    <script type="module" src="/src/main.js"></script>
+  </body>
+</html>

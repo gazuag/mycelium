@@ -70,6 +70,14 @@ class PeerStore:
                 created_at TEXT NOT NULL,
                 object_id TEXT NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS transport_binding_cache (
+                namespace TEXT NOT NULL,
+                fingerprint TEXT NOT NULL,
+                peer_id TEXT NOT NULL,
+                revision INTEGER NOT NULL,
+                record_json TEXT NOT NULL,
+                PRIMARY KEY (namespace, fingerprint, peer_id)
+            );
         """)
         columns = {
             row["name"] for row in self.db.execute("PRAGMA table_info(objects)")
@@ -328,6 +336,47 @@ class PeerStore:
                        object_id = excluded.object_id""",
                 (peer_id, cursor["created_at"], cursor["object_id"]),
             )
+
+    def get_transport_binding_records(self, namespace: str, fingerprint: str) -> list[tuple[str, int, str]]:
+        rows = self.db.execute(
+            """SELECT peer_id, revision, record_json FROM transport_binding_cache
+               WHERE namespace = ? AND fingerprint = ? ORDER BY peer_id""",
+            (namespace, fingerprint),
+        ).fetchall()
+        return [(row["peer_id"], row["revision"], row["record_json"]) for row in rows]
+
+    def advance_transport_binding_revisions(self, updates: list[dict[str, Any]]) -> None:
+        self.db.execute("BEGIN IMMEDIATE")
+        try:
+            for update in updates:
+                row = self.db.execute(
+                    """SELECT revision FROM transport_binding_cache
+                       WHERE namespace = ? AND fingerprint = ? AND peer_id = ?""",
+                    (update["namespace"], update["fingerprint"], update["peer_id"]),
+                ).fetchone()
+                current = row["revision"] if row else -1
+                if current != update["expected_revision"] or update["revision"] <= current:
+                    raise ValueError("transport-binding revision changed or is not newer")
+            for update in updates:
+                self.db.execute(
+                    """INSERT INTO transport_binding_cache
+                       (namespace, fingerprint, peer_id, revision, record_json)
+                       VALUES (?, ?, ?, ?, ?)
+                       ON CONFLICT(namespace, fingerprint, peer_id) DO UPDATE SET
+                           revision = excluded.revision,
+                           record_json = excluded.record_json""",
+                    (
+                        update["namespace"],
+                        update["fingerprint"],
+                        update["peer_id"],
+                        update["revision"],
+                        json.dumps(update["record"], ensure_ascii=False, separators=(",", ":"), allow_nan=False),
+                    ),
+                )
+            self.db.commit()
+        except Exception:
+            self.db.rollback()
+            raise
 
     def counts(self) -> dict[str, int]:
         return {

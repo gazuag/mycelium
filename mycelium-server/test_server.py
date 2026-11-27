@@ -9,12 +9,14 @@ import subprocess
 import textwrap
 import tempfile
 import unittest
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import patch
 
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec, utils
+
+from transport_binding import SIGNING_PREFIX, _canonical, fingerprint as binding_fingerprint
 
 
 def _canonicalize(value):
@@ -187,7 +189,83 @@ class DiscoveryObjectServerTests(unittest.TestCase):
     def setUp(self):
         self.server.DB_CONN.execute('DELETE FROM discovery_posts')
         self.server.DB_CONN.execute('DELETE FROM discovery_profiles')
+        self.server.DB_CONN.execute('DELETE FROM transport_bindings')
+        self.server.DB_CONN.execute('DELETE FROM transport_binding_heads')
         self.server.DB_CONN.commit()
+        self.server._transport_binding_rate_buckets.clear()
+        self.server._transport_binding_rate_cleanup_at = 0.0
+
+    def test_transport_binding_rate_limits_are_per_remote_address(self):
+        first = type('RemoteSocket', (), {'remote_address': ('192.0.2.10', 40000)})()
+        second = type('RemoteSocket', (), {'remote_address': ('192.0.2.11', 40001)})()
+        with patch.object(self.server, 'TRANSPORT_BINDING_PUBLISHES_PER_MINUTE', 2):
+            self.assertTrue(self.server.allow_transport_binding_request(first, publish=True))
+            self.assertTrue(self.server.allow_transport_binding_request(first, publish=True))
+            self.assertFalse(self.server.allow_transport_binding_request(first, publish=True))
+            self.assertTrue(self.server.allow_transport_binding_request(second, publish=True))
+        with patch.object(self.server, 'TRANSPORT_BINDING_REQUESTS_PER_MINUTE', 3):
+            self.assertTrue(self.server.allow_transport_binding_request(first, publish=False))
+            self.assertFalse(self.server.allow_transport_binding_request(first, publish=False))
+
+    def test_transport_binding_messages_use_additive_websocket_route(self):
+        issued = datetime.now(timezone.utc).replace(microsecond=0)
+        expires = issued + timedelta(minutes=10)
+        private_key = ec.generate_private_key(ec.SECP256R1())
+        public_key = base64.b64encode(private_key.public_key().public_bytes(
+            serialization.Encoding.DER,
+            serialization.PublicFormat.SubjectPublicKeyInfo,
+        )).decode('ascii')
+        peer_id = 'browserPeerForTest'
+        binding = {
+            'domain': 'mycelium.transport-binding',
+            'schema_version': 1,
+            'network_namespace': 'mycelium:mainnet',
+            'mycelium_public_key': public_key,
+            'mycelium_fingerprint': binding_fingerprint(public_key),
+            'peer_id': peer_id,
+            'transport_key_type': 'libp2p-ed25519',
+            'revision': 0,
+            'issued_at': issued.strftime('%Y-%m-%dT%H:%M:%SZ'),
+            'expires_at': expires.strftime('%Y-%m-%dT%H:%M:%SZ'),
+            'revoked': False,
+            'address_leases': [{
+                'type': 'multiaddr',
+                'address': f'/ip4/192.0.2.1/tcp/4001/p2p/{peer_id}',
+                'expires_at': (expires - timedelta(seconds=1)).strftime('%Y-%m-%dT%H:%M:%SZ'),
+            }],
+        }
+        signature = private_key.sign(
+            SIGNING_PREFIX + _canonical(binding).encode('utf-8'),
+            ec.ECDSA(hashes.SHA256()),
+        )
+        r, s = utils.decode_dss_signature(signature)
+        record = {
+            'binding': binding,
+            'signature': base64.b64encode(r.to_bytes(32, 'big') + s.to_bytes(32, 'big')).decode('ascii'),
+        }
+        websocket = IncomingSignalWebSocket([
+            {
+                'type': 'TRANSPORT_BINDING_PUBLISH',
+                'request_id': 'publish-wire-1',
+                'namespace': binding['network_namespace'],
+                'record': record,
+            },
+            {
+                'type': 'TRANSPORT_BINDING_GET',
+                'request_id': 'get-wire-1',
+                'namespace': binding['network_namespace'],
+                'fingerprint': binding['mycelium_fingerprint'],
+            },
+        ])
+
+        asyncio.run(self.server.handle_client(websocket))
+
+        self.assertEqual(websocket.messages[0]['type'], 'TRANSPORT_BINDING_RESULT')
+        self.assertEqual(websocket.messages[0]['request_id'], 'publish-wire-1')
+        self.assertTrue(websocket.messages[0]['ok'])
+        self.assertEqual(websocket.messages[1]['type'], 'TRANSPORT_BINDING_RESULT')
+        self.assertEqual(websocket.messages[1]['request_id'], 'get-wire-1')
+        self.assertEqual(websocket.messages[1]['records'], [record])
 
     def test_websocket_open_check_supports_legacy_and_current_apis(self):
         self.assertTrue(self.server.websocket_is_open(FakeWebSocket()))

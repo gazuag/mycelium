@@ -1,0 +1,22 @@
+[Unit]
+Description=Browser-Python WebRTC Direct POC Python peer
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/home/ig/browser-python-webrtc-direct-poc/app
+Environment=HOME=/home/ig
+Environment=PYTHONUNBUFFERED=1
+Environment=LD_LIBRARY_PATH=/home/ig/.local/share/browser-python-webrtc-poc/native/gmp-6.3.0/lib
+ExecStart=/home/ig/browser-python-webrtc-direct-poc/app/.venv/bin/python -u /home/ig/browser-python-webrtc-direct-poc/app/python/peer.py --listen-host 0.0.0.0 --port 32000 --advertise-ip 217.154.78.152 --data-dir /home/ig/.local/share/browser-python-webrtc-poc/state
+Restart=on-failure
+RestartSec=5
+KillSignal=SIGINT
+TimeoutStopSec=15
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=default.target

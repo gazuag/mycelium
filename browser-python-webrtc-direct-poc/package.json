@@ -1,0 +1,21 @@
+{
+  "name": "browser-python-webrtc-direct-poc",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "scripts": {
+    "dev": "vite --port 4174 --strictPort",
+    "build": "vite build"
+  },
+  "dependencies": {
+    "@libp2p/webrtc": "7.0.2",
+    "@multiformats/multiaddr": "13.0.3",
+    "libp2p": "3.5.1"
+  },
+  "devDependencies": {
+    "vite": "6.4.6"
+  },
+  "engines": {
+    "node": ">=18.0.0"
+  }
+}

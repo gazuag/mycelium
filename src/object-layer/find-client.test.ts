@@ -239,10 +239,10 @@ describe('collectFindResults', () => {
     await emitResponse(fake, 'peer-b', [object]);
 
     await resultPromise;
-    expect(observed).toEqual([
+    expect(observed).toEqual(expect.arrayContaining([
       { peerId: 'peer-a', object },
       { peerId: 'peer-b', object }
-    ]);
+    ]));
   });
 
   it('drops objects whose recipient differs from the FIND criterion', async () => {

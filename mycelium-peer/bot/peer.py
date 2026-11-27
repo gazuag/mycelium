@@ -4,6 +4,7 @@ import argparse
 import asyncio
 import base64
 import hashlib
+import ipaddress
 import json
 import logging
 import os
@@ -41,6 +42,7 @@ from .protocol import (
     verify_signature,
 )
 from .store import DEFAULT_OBJECT_CACHE_BYTES, PeerStore
+from .transport_binding import BindingCache, BindingError, create_signed_record
 
 FIND_LIFETIME_SECONDS = 5.0
 FIND_MAX_TTL = 8
@@ -360,6 +362,11 @@ class PeerNode:
         auto_follow_back: bool | None = None,
         bio: str | None = None,
         encryption_public_key: str | None = None,
+        libp2p_enabled: bool = False,
+        libp2p_listen_host: str = "127.0.0.1",
+        libp2p_port: int = 0,
+        libp2p_data_dir: Path | None = None,
+        libp2p_advertise_ip: str | None = None,
     ):
         if max_peers < 1 or max_peers > HARD_MAX_PEERS:
             raise ValueError(f"maximum peer connections must be between 1 and {HARD_MAX_PEERS}")
@@ -399,6 +406,262 @@ class PeerNode:
         self.find_semaphore = asyncio.Semaphore(MAX_FIND_IN_FLIGHT)
         self.stopping = False
         self.signalling: Any = None
+        self.transport_binding_caches: dict[tuple[str, str], BindingCache] = {}
+        self._transport_binding_requests: dict[
+            str, tuple[tuple[str, str], asyncio.Future[list[dict[str, Any]]]]
+        ] = {}
+        self._transport_binding_publish_requests: dict[str, asyncio.Future[int]] = {}
+        self.libp2p_enabled = libp2p_enabled
+        self.libp2p_listen_host = libp2p_listen_host
+        self.libp2p_port = libp2p_port
+        self.libp2p_data_dir = libp2p_data_dir or (store.path.parent / "libp2p")
+        self.libp2p_advertise_ip = libp2p_advertise_ip
+        self.libp2p_transport: Any = None
+        self.libp2p_peer_id: str | None = None
+        self.libp2p_addresses: list[str] = []
+        self.libp2p_transport_peers: dict[str, tuple[str, float]] = {}
+        self.libp2p_binding_lookup_at: dict[str, float] = {}
+        self.libp2p_direct_wait_until: dict[str, float] = {}
+        self.libp2p_binding_refresh_task: asyncio.Task[None] | None = None
+        self._signalling_lost = asyncio.Event()
+        self._signalling_lost.set()
+
+    def _resolve_libp2p_peer(self, transport_peer_id: str) -> str | None:
+        value = self.libp2p_transport_peers.get(transport_peer_id)
+        if value is None:
+            return None
+        peer_id, expires_at = value
+        if time.time() >= expires_at:
+            self.libp2p_transport_peers.pop(transport_peer_id, None)
+            return None
+        return peer_id
+
+    def _register_libp2p_link(self, peer_id: str, link: Any) -> None:
+        if link.closed:
+            return
+        existing = self.links.get(peer_id)
+        if existing is not None and existing.is_open:
+            asyncio.create_task(link.close())
+            return
+        if existing is not None:
+            asyncio.create_task(existing.close())
+        link.node = self
+        link.open_handled = True
+        self.libp2p_direct_wait_until.pop(peer_id, None)
+        self.links[peer_id] = link
+        asyncio.create_task(self.on_link_open(peer_id))
+
+    def _handle_libp2p_message(self, peer_id: str, raw: str, link: Any) -> None:
+        self.spawn_packet_task(peer_id, raw, link)
+
+    async def _start_libp2p_transport(self) -> None:
+        if not self.libp2p_enabled or self.libp2p_transport is not None:
+            return
+        from .libp2p_transport import Libp2pTransport
+
+        transport = Libp2pTransport(
+            self.libp2p_data_dir,
+            self.libp2p_listen_host,
+            self.libp2p_port,
+            on_link=self._register_libp2p_link,
+            on_message=self._handle_libp2p_message,
+            resolve_peer=self._resolve_libp2p_peer,
+            advertise_ip=self.libp2p_advertise_ip,
+        )
+        peer_id, addresses = await transport.start()
+        self.libp2p_transport = transport
+        self.libp2p_peer_id = peer_id
+        self.libp2p_addresses = addresses
+        logging.info("Started optional libp2p WebRTC Direct transport peer=%s addresses=%s", peer_id, addresses)
+
+    async def _publish_libp2p_binding(self) -> None:
+        if not self.libp2p_transport or not self.libp2p_peer_id:
+            return
+        if self.signalling is None:
+            raise ConnectionError("Discovery signalling is unavailable")
+        public_addresses = []
+        for address in self.libp2p_addresses:
+            if "/webrtc-direct/" not in address or not address.endswith("/p2p/" + self.libp2p_peer_id):
+                continue
+            parts = address.split("/")
+            try:
+                if len(parts) > 2 and parts[1] == "ip4":
+                    ip = ipaddress.ip_address(parts[2])
+                elif len(parts) > 2 and parts[1] == "ip6":
+                    ip = ipaddress.ip_address(parts[2])
+                else:
+                    continue
+            except ValueError:
+                continue
+            if ip.is_global:
+                public_addresses.append(address)
+        if not public_addresses:
+            logging.info("No public WebRTC Direct address to publish; libp2p remains local-only")
+            return
+        namespace = "mycelium:mainnet"
+        current_records = await self.get_transport_bindings(namespace, fingerprint=self.identity.node_id)
+        previous_revision = max((
+            record["binding"]["revision"] for record in current_records
+            if record["binding"].get("peer_id") == self.libp2p_peer_id
+        ), default=-1)
+        stored_revision = self.store.get_setting("libp2p_binding_revision")
+        try:
+            stored_revision_value = int(stored_revision) if stored_revision is not None else -1
+        except ValueError:
+            stored_revision_value = -1
+        revision = max(previous_revision, stored_revision_value) + 1
+        record = create_signed_record(
+            self.identity, namespace=namespace, peer_id=self.libp2p_peer_id,
+            addresses=public_addresses[:8], revision=revision,
+        )
+        request_id = str(uuid.uuid4())
+        future: asyncio.Future[int] = asyncio.get_running_loop().create_future()
+        self._transport_binding_publish_requests[request_id] = future
+        try:
+            await self.signalling.send(json.dumps({
+                "type": "TRANSPORT_BINDING_PUBLISH",
+                "request_id": request_id,
+                "namespace": namespace,
+                "record": record,
+            }, separators=(",", ":")))
+            published_revision = await asyncio.wait_for(future, timeout=15)
+            if published_revision != revision:
+                raise ValueError("Discovery server returned an unexpected transport-binding revision")
+            self.store.set_setting("libp2p_binding_revision", str(revision))
+            logging.info("Published signed libp2p transport binding revision=%d peer=%s", revision, self.libp2p_peer_id)
+        finally:
+            self._transport_binding_publish_requests.pop(request_id, None)
+
+    async def _transport_binding_refresh_loop(self) -> None:
+        while not self.stopping:
+            if self.signalling is None:
+                await asyncio.sleep(5)
+                continue
+            retry_after = 12 * 60 * 60
+            try:
+                await self._publish_libp2p_binding()
+            except asyncio.CancelledError:
+                raise
+            except Exception as error:
+                logging.warning("Could not publish libp2p transport binding: %s", error)
+                retry_after = 60
+            try:
+                await asyncio.wait_for(self._signalling_lost.wait(), timeout=retry_after)
+            except asyncio.TimeoutError:
+                pass
+
+    async def _load_libp2p_addresses(self, peer_id: str) -> list[tuple[str, str]]:
+        if not self.libp2p_transport or self.signalling is None:
+            return []
+        now = time.monotonic()
+        if now - self.libp2p_binding_lookup_at.get(peer_id, 0) >= 60:
+            await self.get_transport_bindings("mycelium:mainnet", fingerprint=peer_id)
+            self.libp2p_binding_lookup_at[peer_id] = now
+            for transport_id, (bound_peer, _) in list(self.libp2p_transport_peers.items()):
+                if bound_peer == peer_id:
+                    self.libp2p_transport_peers.pop(transport_id, None)
+        cache = self.transport_binding_caches.get(("mycelium:mainnet", peer_id))
+        if cache is None:
+            return []
+        addresses: list[tuple[str, str]] = []
+        for record in cache.records:
+            binding = record["binding"]
+            transport_peer_id = binding["peer_id"]
+            if binding.get("transport_key_type") != "libp2p-ed25519":
+                continue
+            binding_expiry = parse_time(binding.get("expires_at"))
+            if binding_expiry is None:
+                continue
+            leases = binding.get("address_leases", [])
+            lease_expiries = [
+                parsed for lease in leases if isinstance(lease, dict)
+                if (parsed := parse_time(lease.get("expires_at"))) is not None
+            ]
+            if lease_expiries:
+                self.libp2p_transport_peers[transport_peer_id] = (
+                    peer_id, min(binding_expiry, *lease_expiries)
+                )
+            for lease in leases:
+                address = lease.get("address") if isinstance(lease, dict) else None
+                lease_expiry = parse_time(lease.get("expires_at")) if isinstance(lease, dict) else None
+                if (isinstance(address, str) and "/webrtc-direct/" in address
+                        and address.endswith("/p2p/" + transport_peer_id)
+                        and binding_expiry is not None and lease_expiry is not None):
+                    parts = address.split("/")
+                    try:
+                        public_ip = ipaddress.ip_address(parts[2]) if len(parts) > 2 and parts[1] == "ip4" else None
+                    except ValueError:
+                        public_ip = None
+                    if public_ip is not None and public_ip.version == 4 and public_ip.is_global:
+                        addresses.append((transport_peer_id, address))
+        return addresses
+
+    async def _try_libp2p_connection(self, peer_id: str) -> bool | None:
+        addresses = await self._load_libp2p_addresses(peer_id)
+        if self.libp2p_transport is None:
+            return False
+        if not addresses:
+            cache = self.transport_binding_caches.get(("mycelium:mainnet", peer_id))
+            if cache is None or not cache.records:
+                self.libp2p_direct_wait_until.pop(peer_id, None)
+                return False
+            wait_until = self.libp2p_direct_wait_until.setdefault(
+                peer_id, time.monotonic() + 20
+            )
+            if time.monotonic() < wait_until:
+                return None
+            self.libp2p_direct_wait_until.pop(peer_id, None)
+            return False
+        if self.libp2p_peer_id is None:
+            return False
+        if all(self.libp2p_peer_id >= transport_peer_id for transport_peer_id, _ in addresses):
+            wait_until = self.libp2p_direct_wait_until.setdefault(
+                peer_id, time.monotonic() + 20
+            )
+            if time.monotonic() < wait_until:
+                return None
+            self.libp2p_direct_wait_until.pop(peer_id, None)
+            return False
+        for transport_peer_id, address in addresses:
+            if self.libp2p_peer_id >= transport_peer_id:
+                continue
+            try:
+                await self.libp2p_transport.dial(transport_peer_id, address, peer_id)
+                logging.info("Opened libp2p WebRTC Direct session with Mycelium peer %s", peer_id)
+                return True
+            except Exception as error:
+                logging.info("libp2p direct dial to %s failed; retaining WebRTC fallback: %s", peer_id, error)
+        return False
+
+    async def get_transport_bindings(
+        self,
+        namespace: str,
+        timeout: float = 15.0,
+        *,
+        fingerprint: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """Explicitly fetch, verify, and cache bindings; this never dials peers."""
+        if self.signalling is None:
+            raise ConnectionError("Transport-binding lookup requires an active signalling connection")
+        requested_fingerprint = fingerprint if fingerprint is not None else self.identity.node_id
+        cache_key = (namespace, requested_fingerprint)
+        cache = self.transport_binding_caches.get(cache_key)
+        if cache is None:
+            cache = BindingCache(namespace, requested_fingerprint, self.store)
+            self.transport_binding_caches[cache_key] = cache
+        request_id = str(uuid.uuid4())
+        future: asyncio.Future[list[dict[str, Any]]] = asyncio.get_running_loop().create_future()
+        self._transport_binding_requests[request_id] = (cache_key, future)
+        try:
+            await self.signalling.send(json.dumps({
+                "type": "TRANSPORT_BINDING_GET",
+                "request_id": request_id,
+                "namespace": namespace,
+                "fingerprint": requested_fingerprint,
+            }, separators=(",", ":")))
+            return await asyncio.wait_for(future, timeout)
+        finally:
+            self._transport_binding_requests.pop(request_id, None)
 
     def _load_display_name(self, configured: str | None) -> str:
         value = configured if configured is not None else self.store.get_setting("display_name")
@@ -487,7 +750,13 @@ class PeerNode:
         encoded = json.dumps(packet, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
         if len(encoded.encode("utf-8")) > MAX_PACKET_BYTES:
             raise ValueError("outgoing packet exceeds size limit")
-        link.channel.send(encoded)
+        sender = getattr(link, "send", None)
+        if callable(sender):
+            result = sender(encoded)
+            if asyncio.iscoroutine(result):
+                await result
+        else:
+            link.channel.send(encoded)
 
     async def send_packet(
         self,
@@ -1593,7 +1862,18 @@ class PeerNode:
         for peer_id in candidates:
             if slots <= 0:
                 break
-            if self.identity.node_id > peer_id:
+            elected_initiator = self.identity.node_id < peer_id
+            if self.libp2p_transport:
+                try:
+                    libp2p_result = await self._try_libp2p_connection(peer_id)
+                    if libp2p_result is True:
+                        slots -= 1
+                        continue
+                    if libp2p_result is None:
+                        continue
+                except Exception as error:
+                    logging.debug("Could not inspect libp2p binding for %s: %s", peer_id, error)
+            if not elected_initiator:
                 continue
             count, next_attempt = self.attempts.get(peer_id, (0, 0))
             if time.monotonic() < next_attempt:
@@ -1701,6 +1981,39 @@ class PeerNode:
         return link
 
     async def _handle_discovery_packet(self, packet: Any) -> None:
+        if isinstance(packet, dict) and packet.get("type") == "TRANSPORT_BINDING_RESULT":
+            request_id = packet.get("request_id")
+            publish_future = self._transport_binding_publish_requests.get(request_id) if isinstance(request_id, str) else None
+            if publish_future is not None:
+                if packet.get("ok") is True and type(packet.get("revision")) is int:
+                    if not publish_future.done():
+                        publish_future.set_result(packet["revision"])
+                else:
+                    error = packet.get("error")
+                    code = error.get("code") if isinstance(error, dict) else "INVALID_RESPONSE"
+                    if not publish_future.done():
+                        publish_future.set_exception(BindingError(str(code), "Transport-binding publication failed"))
+                return
+            pending = self._transport_binding_requests.get(request_id) if isinstance(request_id, str) else None
+            if pending is None:
+                return
+            cache_key, future = pending
+            if packet.get("ok") is not True:
+                error = packet.get("error")
+                code = error.get("code") if isinstance(error, dict) else "INVALID_RESPONSE"
+                if not future.done():
+                    future.set_exception(BindingError(str(code), "Transport-binding lookup failed"))
+                return
+            cache = self.transport_binding_caches[cache_key]
+            try:
+                cache.apply(packet.get("records"))
+            except BindingError as error:
+                if not future.done():
+                    future.set_exception(error)
+                return
+            if not future.done():
+                future.set_result(cache.records)
+            return
         if not validate_packet_shape(packet):
             return
         if packet.get("type") == "PEER_POOL_RESULT":
@@ -1715,6 +2028,12 @@ class PeerNode:
 
     async def run(self, signal_url: str) -> None:
         delay = 1.0
+        if self.libp2p_enabled:
+            try:
+                await self._start_libp2p_transport()
+            except Exception as error:
+                logging.warning("Optional py-libp2p transport unavailable; continuing with aiortc: %s", error)
+                self.libp2p_enabled = False
         while not self.stopping:
             try:
                 logging.info("Connecting to signalling service %s", signal_url)
@@ -1726,7 +2045,15 @@ class PeerNode:
                     close_timeout=5,
                 ) as socket:
                     self.signalling = socket
+                    self._signalling_lost.clear()
                     await socket.send(json.dumps({"type": "register", "id": self.identity.node_id}))
+                    if self.libp2p_transport and (
+                        self.libp2p_binding_refresh_task is None
+                        or self.libp2p_binding_refresh_task.done()
+                    ):
+                        self.libp2p_binding_refresh_task = asyncio.create_task(
+                            self._transport_binding_refresh_loop()
+                        )
                     delay = 1.0
                     maintenance = asyncio.create_task(self._maintenance_loop())
                     pool_refresh = asyncio.create_task(self._peer_pool_loop())
@@ -1748,6 +2075,7 @@ class PeerNode:
                                 await self._handle_discovery_packet(message)
                     finally:
                         self.signalling = None
+                        self._signalling_lost.set()
                         maintenance.cancel()
                         pool_refresh.cancel()
                         await asyncio.gather(maintenance, pool_refresh, return_exceptions=True)
@@ -1756,6 +2084,8 @@ class PeerNode:
             except asyncio.CancelledError:
                 raise
             except Exception as error:
+                self.signalling = None
+                self._signalling_lost.set()
                 if not self.stopping:
                     logging.warning("Signalling unavailable: %s", error)
             if self.stopping:
@@ -1789,6 +2119,10 @@ class PeerNode:
 
     async def close(self) -> None:
         self.stopping = True
+        if self.libp2p_binding_refresh_task:
+            self.libp2p_binding_refresh_task.cancel()
+            await asyncio.gather(self.libp2p_binding_refresh_task, return_exceptions=True)
+            self.libp2p_binding_refresh_task = None
         self._fail_parent_lookups()
         for peer_id, state in list(self.feed_syncs.items()):
             self._finish_feed_sync(peer_id, state)
@@ -1811,6 +2145,9 @@ class PeerNode:
             task.cancel()
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
+        if self.libp2p_transport is not None:
+            await self.libp2p_transport.stop()
+            self.libp2p_transport = None
 
 
 class PeerLink:
@@ -1836,6 +2173,11 @@ class PeerLink:
     @property
     def is_open(self) -> bool:
         return bool(self.channel and self.channel.readyState == "open" and not self.closed)
+
+    async def send(self, message: str) -> None:
+        if not self.is_open:
+            raise ConnectionError(f"peer {self.peer_id} is unavailable")
+        self.channel.send(message)
 
     def _on_datachannel(self, channel: Any) -> None:
         self.channel = channel
@@ -2140,12 +2482,49 @@ def parse_args() -> argparse.Namespace:
     )
     parser.set_defaults(auto_follow_back=auto_follow_back_default)
     parser.add_argument(
+        "--libp2p-enabled", action="store_true",
+        default=_environment_bool("MYCELIUM_LIBP2P_ENABLED") if os.environ.get("MYCELIUM_LIBP2P_ENABLED") else False,
+        help="enable the experimental optional py-libp2p WebRTC Direct transport",
+    )
+    parser.add_argument(
+        "--libp2p-listen-host", default=os.environ.get("MYCELIUM_LIBP2P_LISTEN_HOST", "127.0.0.1"),
+        help="IPv4 address for the optional WebRTC Direct UDP listener (default: loopback)",
+    )
+    parser.add_argument(
+        "--libp2p-port", type=int, default=int(os.environ.get("MYCELIUM_LIBP2P_PORT", "0")),
+        help="UDP port for WebRTC Direct (default: OS-assigned; use a fixed port for public ingress)",
+    )
+    parser.add_argument(
+        "--libp2p-advertise-ip", default=os.environ.get("MYCELIUM_LIBP2P_ADVERTISE_IP"),
+        help="verified public IPv4 address to advertise for WebRTC Direct",
+    )
+    parser.add_argument(
         "--log-level",
         default=os.environ.get("MYCELIUM_LOG_LEVEL", "INFO"),
         choices=("DEBUG", "INFO", "WARNING", "ERROR"),
         help="logging threshold; logs are written to standard output/error",
     )
-    return parser.parse_args()
+    args = parser.parse_args()
+    if not 0 <= args.libp2p_port <= 65535:
+        parser.error("--libp2p-port must be between 0 and 65535")
+    try:
+        listen_ip = ipaddress.ip_address(args.libp2p_listen_host)
+    except ValueError as error:
+        parser.error(f"--libp2p-listen-host must be an IP address: {error}")
+    if listen_ip.version != 4:
+        parser.error("--libp2p-listen-host currently supports IPv4 only")
+    if args.libp2p_advertise_ip is not None:
+        try:
+            advertise_ip = ipaddress.ip_address(args.libp2p_advertise_ip)
+        except ValueError as error:
+            parser.error(f"--libp2p-advertise-ip must be an IP address: {error}")
+        if advertise_ip.version != 4 or not advertise_ip.is_global:
+            parser.error("--libp2p-advertise-ip must be a public IPv4 address")
+        if args.libp2p_port == 0:
+            parser.error("--libp2p-advertise-ip requires a fixed --libp2p-port")
+        if args.libp2p_listen_host not in ("0.0.0.0", args.libp2p_advertise_ip):
+            parser.error("--libp2p-advertise-ip requires --libp2p-listen-host 0.0.0.0 or the same address")
+    return args
 
 
 def validate_signal_url(value: str) -> str:
@@ -2184,6 +2563,11 @@ async def async_main(args: argparse.Namespace) -> None:
         args.auto_follow_back,
         args.bio,
         encryption_public_key,
+        args.libp2p_enabled,
+        args.libp2p_listen_host,
+        args.libp2p_port,
+        args.data_dir / "libp2p",
+        args.libp2p_advertise_ip,
     )
     usage = store.usage()
     counts = store.counts()

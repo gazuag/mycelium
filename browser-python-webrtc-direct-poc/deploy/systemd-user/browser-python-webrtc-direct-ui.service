@@ -1,0 +1,24 @@
+[Unit]
+Description=Browser-Python WebRTC Direct POC HTTPS UI
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/home/ig/browser-python-webrtc-direct-poc/app
+Environment=HOME=/home/ig
+Environment=NODE_ENV=production
+Environment=VITE_HOST=0.0.0.0
+Environment=VITE_PORT=4175
+Environment=VITE_ALLOWED_HOST=webrtc-poc.unfilter.ing
+Environment=TLS_CERT_FILE=/home/ig/.local/share/browser-python-webrtc-poc/certbot/config/live/webrtc-poc/fullchain.pem
+Environment=TLS_KEY_FILE=/home/ig/.local/share/browser-python-webrtc-poc/certbot/config/live/webrtc-poc/privkey.pem
+ExecStart=/home/ig/browser-python-webrtc-direct-poc/runtime/node-v22.23.5/bin/node /home/ig/browser-python-webrtc-direct-poc/app/node_modules/vite/bin/vite.js preview --host 0.0.0.0 --port 4175 --strictPort
+Restart=on-failure
+RestartSec=5
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=default.target

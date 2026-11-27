@@ -1,0 +1,92 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="color-scheme" content="light dark" />
+    <title>Browser–Python WebRTC Direct Interop</title>
+  </head>
+  <body>
+    <main>
+      <h1>Browser–Python WebRTC Direct</h1>
+      <p class="notice">
+        This isolated test uses only libp2p WebRTC Direct. It has no signaling
+        broker, TURN, Circuit Relay, or fallback transport.
+      </p>
+
+      <section>
+        <h2>Browser peer</h2>
+        <button id="start-peer">Start browser peer</button>
+        <label class="inline-label" for="allow-private">
+          <input id="allow-private" type="checkbox" />
+          Allow private/loopback target for local testing only
+        </label>
+        <p>Status: <strong id="peer-status">Not started</strong></p>
+        <p>Browser Peer ID: <code id="local-peer-id">—</code></p>
+      </section>
+
+      <section>
+        <h2>Connect to Python</h2>
+        <label for="python-address">Python WebRTC Direct multiaddress</label>
+        <input
+          id="python-address"
+          autocomplete="off"
+          placeholder="/ip4/…/udp/…/webrtc-direct/certhash/…/p2p/…"
+        />
+        <label for="dialer-version">WebRTC Direct dialer version</label>
+        <select id="dialer-version">
+          <option value="2" selected>Version 2 (default)</option>
+          <option value="1">Version 1</option>
+        </select>
+        <label for="payload">Echo payload</label>
+        <input id="payload" value="hello from the browser" />
+        <button id="connect" disabled>Connect and exchange</button>
+      </section>
+
+      <section>
+        <h2>Result</h2>
+        <pre id="result">No connection attempt yet.</pre>
+      </section>
+
+      <section>
+        <h2>Diagnostic log</h2>
+        <pre id="log" aria-live="polite"></pre>
+      </section>
+    </main>
+    <script>
+      window.__webrtcDirectPeerConnections = []
+      const NativeRTCPeerConnection = window.RTCPeerConnection
+      if (typeof NativeRTCPeerConnection === 'function') {
+        window.RTCPeerConnection = new Proxy(NativeRTCPeerConnection, {
+          construct(target, args) {
+            const peerConnection = Reflect.construct(target, args)
+            window.__webrtcDirectPeerConnections.push(peerConnection)
+            for (const [eventName, property] of [
+              ['icegatheringstatechange', 'iceGatheringState'],
+              ['iceconnectionstatechange', 'iceConnectionState'],
+              ['connectionstatechange', 'connectionState'],
+              ['signalingstatechange', 'signalingState']
+            ]) {
+              peerConnection.addEventListener(eventName, () => {
+                window.dispatchEvent(new CustomEvent('webrtc-direct:state', {
+                  detail: { eventName, state: peerConnection[property] }
+                }))
+              })
+            }
+            peerConnection.addEventListener('icecandidateerror', (event) => {
+              window.dispatchEvent(new CustomEvent('webrtc-direct:candidate-error', {
+                detail: {
+                  errorCode: event.errorCode,
+                  errorText: event.errorText,
+                  url: event.url
+                }
+              }))
+            })
+            return peerConnection
+          }
+        })
+      }
+    </script>
+    <script type="module" src="/browser/main.js"></script>
+  </body>
+</html>

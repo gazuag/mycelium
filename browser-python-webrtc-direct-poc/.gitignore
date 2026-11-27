@@ -1,0 +1,8 @@
+.venv/
+node_modules/
+dist/
+data/
+.playwright-browsers/
+.env
+__pycache__/
+*.py[cod]
