@@ -54,8 +54,38 @@ describe('identity profile contact updates', () => {
     expect(updated).toMatchObject({
       fingerprint: 'peer-id',
       displayName: 'Retrieved name',
-      followed: false
+      followed: false,
+      encryptionPublicKey: 'encryption-key'
     });
     expect(updated).not.toHaveProperty('trusted');
+  });
+
+  it('does not silently replace an already accepted DM key when a profile key changes', () => {
+    const profile: IdentityObject = {
+      object_id: 'profile-id',
+      object_type: 'mycelium.identity',
+      author: 'signing-key',
+      created_at: '2026-10-01T00:00:00.000Z',
+      payload: {
+        display_name: 'Retrieved name',
+        bio: '',
+        encryption_public_key: 'new-encryption-key',
+        encryption_key_binding: {
+          signing_public_key: 'signing-key',
+          encryption_public_key: 'new-encryption-key',
+          created_at: '2026-10-01T00:00:00.000Z',
+          signature: 'signature'
+        }
+      },
+      signature: 'signature',
+      replication_policy: {}
+    };
+    const updated = contactWithIdentityProfile({
+      ...contact(),
+      encryptionPublicKey: 'previous-encryption-key'
+    }, profile, 'peer-id');
+
+    expect(updated.encryptionPublicKey).toBe('previous-encryption-key');
+    expect(updated.encryptionKeyChanged).toBe(true);
   });
 });

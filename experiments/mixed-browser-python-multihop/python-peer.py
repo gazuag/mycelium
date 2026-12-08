@@ -9,7 +9,6 @@ from pathlib import Path
 from bot.peer import PeerNode
 from bot.protocol import Identity
 from bot.store import PeerStore
-from bot.transport_binding import create_signed_record
 
 NAMESPACE = "mycelium:mainnet"
 
@@ -119,14 +118,12 @@ async def main():
         address = next((value for value in node.libp2p_addresses if "/webrtc-direct/" in value), None)
         if not address:
             raise RuntimeError("Python PeerNode did not expose a loopback WebRTC Direct address")
-        binding_address = address.replace("/ip4/127.0.0.1/", "/ip4/8.8.8.8/")
-        record = create_signed_record(
-            identity,
-            namespace=NAMESPACE,
-            peer_id=node.libp2p_peer_id,
-            addresses=[binding_address],
-            revision=0,
-        )
+        # This isolated browser/Python test runs on one machine; keep the signed
+        # address truthful and let the dev-only browser session policy accept loopback.
+        binding_address = address
+        record = node._get_local_transport_binding()
+        if not isinstance(record, dict):
+            raise RuntimeError("Python PeerNode did not create its local signed transport binding")
         request_id = str(uuid.uuid4())
         future = asyncio.get_running_loop().create_future()
         node._transport_binding_publish_requests[request_id] = future

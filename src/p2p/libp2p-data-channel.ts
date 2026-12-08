@@ -5,6 +5,8 @@ import type { PeerDataChannel } from './webrtc';
 export const MAX_LIBP2P_PEER_MESSAGE_BYTES = 1024 * 1024;
 const FRAME_HEADER_BYTES = 4;
 const MAX_BUFFERED_STREAM_BYTES = MAX_LIBP2P_PEER_MESSAGE_BYTES * 4;
+const MAX_PENDING_MESSAGES = 32;
+const MAX_PENDING_MESSAGE_BYTES = MAX_BUFFERED_STREAM_BYTES;
 
 export function encodeLibp2pFrame(payload: Uint8Array): Uint8Array {
   if (payload.byteLength === 0 || payload.byteLength > MAX_LIBP2P_PEER_MESSAGE_BYTES) {
@@ -64,7 +66,24 @@ export class Libp2pDataChannelAdapter implements PeerDataChannel {
   readyState: RTCDataChannelState = 'connecting';
   onopen: RTCDataChannel['onopen'] = null;
   onclose: RTCDataChannel['onclose'] = null;
-  onmessage: RTCDataChannel['onmessage'] = null;
+
+  private messageHandler: RTCDataChannel['onmessage'] = null;
+  private readonly pendingMessages: MessageEvent[] = [];
+  private pendingMessageBytes = 0;
+
+  get onmessage(): RTCDataChannel['onmessage'] {
+    return this.messageHandler;
+  }
+
+  set onmessage(handler: RTCDataChannel['onmessage']) {
+    this.messageHandler = handler;
+    if (!handler || this.pendingMessages.length === 0) return;
+    const pending = this.pendingMessages.splice(0);
+    this.pendingMessageBytes = 0;
+    for (const event of pending) {
+      handler.call(this as unknown as RTCDataChannel, event);
+    }
+  }
 
   private readonly encoder = new TextEncoder();
   private readonly decoder = new TextDecoder('utf-8', { fatal: true });
@@ -125,7 +144,18 @@ export class Libp2pDataChannelAdapter implements PeerDataChannel {
       const bytes = data instanceof Uint8Array ? data : data.subarray();
       for (const frame of this.frameDecoder.push(bytes)) {
         const message = new MessageEvent('message', { data: this.decoder.decode(frame) });
-        this.onmessage?.call(this as unknown as RTCDataChannel, message);
+        if (this.messageHandler) {
+          this.messageHandler.call(this as unknown as RTCDataChannel, message);
+          continue;
+        }
+        if (this.pendingMessages.length >= MAX_PENDING_MESSAGES
+          || this.pendingMessageBytes + frame.byteLength > MAX_PENDING_MESSAGE_BYTES) {
+          this.stream.abort(new Error('Pending Mycelium peer messages exceeded the pre-attachment buffer limit'));
+          this.finish();
+          return;
+        }
+        this.pendingMessages.push(message);
+        this.pendingMessageBytes += frame.byteLength;
       }
     } catch (error) {
       this.stream.abort(error instanceof Error ? error : new Error(String(error)));
@@ -137,6 +167,8 @@ export class Libp2pDataChannelAdapter implements PeerDataChannel {
     if (this.closed) return;
     this.closed = true;
     this.readyState = 'closed';
+    this.pendingMessages.length = 0;
+    this.pendingMessageBytes = 0;
     const event = new Event('close');
     this.onclose?.call(this as unknown as RTCDataChannel, event);
     for (const listener of this.closeListeners) listener();

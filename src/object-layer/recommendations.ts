@@ -101,3 +101,36 @@ export class RecommendationIndex {
     };
   }
 }
+export function selectP2PDiscoverySample(
+  posts: readonly LocalPostView[],
+  recommendations: readonly DistributedObject[],
+  capacity = 20,
+  random: () => number = Math.random
+): LocalPostView[] {
+  const replyCounts = new Map<string, number>();
+  for (const post of posts) {
+    const payload = post.object.payload;
+    const parentId = payload && typeof payload === 'object' && !Array.isArray(payload)
+      ? (payload as Record<string, unknown>).reply_to
+      : undefined;
+    if (typeof parentId === 'string') replyCounts.set(parentId, (replyCounts.get(parentId) ?? 0) + 1);
+  }
+
+  const index = new RecommendationIndex();
+  index.addAll(recommendations);
+  return posts.flatMap((post) => {
+    const payload = post.object.payload;
+    const isReply = payload && typeof payload === 'object' && !Array.isArray(payload)
+      && typeof (payload as Record<string, unknown>).reply_to === 'string';
+    if (isReply) return [];
+    const summary = index.getSummary(post.object.object_id);
+    const replies = replyCounts.get(post.object.object_id) ?? 0;
+    const weight = 1 + Math.sqrt(replies) + Math.sqrt(summary.active_recommender_count);
+    const sample = random();
+    const unit = Math.min(1, Math.max(Number.EPSILON, Number.isFinite(sample) ? sample : 0.5));
+    return [{ post, key: -Math.log(unit) / weight }];
+  }).sort((left, right) => left.key - right.key
+    || left.post.object.object_id.localeCompare(right.post.object.object_id))
+    .slice(0, Math.max(0, capacity))
+    .map(({ post }) => post);
+}

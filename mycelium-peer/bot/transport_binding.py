@@ -15,8 +15,15 @@ from cryptography.exceptions import InvalidSignature, UnsupportedAlgorithm
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec, utils
 
+from .transport_address_policy import (
+    TransportAddressPolicy,
+    TransportAddressPolicyError,
+    validate_transport_address,
+)
+
 PREFIX = b"mycelium.transport-binding.v1\n"
 MAX_LIFETIME_SECONDS = 24 * 60 * 60
+MAX_BINDING_RECORDS_PER_IDENTITY = 128
 NAMESPACE_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}\Z")
 FINGERPRINT_RE = re.compile(r"(?:[0-9a-f]{2}:){7}[0-9a-f]{2}\Z")
 
@@ -68,7 +75,8 @@ def _timestamp(value: Any, field: str) -> datetime:
 
 
 def verify_record(record: Any, *, namespace: str, fingerprint: str, highest_revision: int = -1,
-                  now: datetime | str | None = None) -> dict[str, Any]:
+                  now: datetime | str | None = None,
+                  address_policy: TransportAddressPolicy = "any") -> dict[str, Any]:
     if not isinstance(record, dict) or set(record) != {"binding", "signature"}:
         _fail("INVALID_RECORD", "Unexpected record fields")
     binding = record["binding"]
@@ -114,8 +122,12 @@ def verify_record(record: Any, *, namespace: str, fingerprint: str, highest_revi
         if not isinstance(lease, dict) or set(lease) != {"type", "address", "expires_at"}:
             _fail("INVALID_ADDRESS_LEASE", "Invalid lease fields")
         address = lease["address"]
-        if lease["type"] != "multiaddr" or not isinstance(address, str) or len(address) > 2048 or not re.fullmatch(r"/[!-~]+/p2p/[A-Za-z0-9]+", address) or not address.endswith("/p2p/" + peer_id):
-            _fail("PEER_ID_MISMATCH", "Address does not end in this Peer ID")
+        if lease["type"] != "multiaddr" or not isinstance(address, str):
+            _fail("INVALID_ADDRESS_LEASE", "Invalid address lease")
+        try:
+            validate_transport_address(address, peer_id, address_policy)
+        except TransportAddressPolicyError as error:
+            _fail(error.code, str(error))
         lease_expires = _timestamp(lease["expires_at"], "lease expires_at")
         if lease_expires <= current or lease_expires <= issued or lease_expires > expires:
             _fail("EXPIRED_ADDRESS_LEASE", "Address lease is expired or out of bounds")
@@ -159,8 +171,12 @@ def create_signed_record(
         _fail("INVALID_ADDRESS_LEASE", "One to eight transport addresses are required")
     leases = []
     for address in addresses:
-        if not isinstance(address, str) or len(address) > 2048 or not address.endswith("/p2p/" + peer_id):
-            _fail("INVALID_ADDRESS_LEASE", "Transport address must end in the supplied Peer ID")
+        if not isinstance(address, str):
+            _fail("INVALID_ADDRESS_LEASE", "Transport address must be a string")
+        try:
+            validate_transport_address(address, peer_id, "any")
+        except TransportAddressPolicyError as error:
+            _fail(error.code, str(error))
         leases.append({"type": "multiaddr", "address": address, "expires_at": expires_at})
     binding = {
         "domain": "mycelium.transport-binding",
@@ -198,19 +214,28 @@ class BindingCache:
         self._last_records: dict[str, dict[str, Any]] = {}
         self._revisions: dict[str, int] = {}
         if store is not None:
+            self._revisions = {
+                peer_id: revision
+                for peer_id, revision in store.get_transport_binding_revision_heads(namespace, fingerprint)
+            }
             for peer_id, revision, record_json in store.get_transport_binding_records(namespace, fingerprint):
-                record = json.loads(record_json)
-                self._revisions[peer_id] = revision
-                self._last_records[peer_id] = record
+                if self._revisions.get(peer_id, revision) != revision:
+                    continue
                 try:
+                    record = json.loads(record_json)
+                    if (not isinstance(record, dict) or not isinstance(record.get("binding"), dict)
+                            or record["binding"].get("peer_id") != peer_id
+                            or record["binding"].get("revision") != revision):
+                        continue
                     verified = verify_record(
                         record, namespace=namespace, fingerprint=fingerprint,
                         highest_revision=revision - 1,
                     )
-                except BindingError as error:
-                    if error.code not in {"EXPIRED_OR_INVALID_LIFETIME", "EXPIRED_ADDRESS_LEASE"}:
-                        raise
+                except (BindingError, json.JSONDecodeError, TypeError, ValueError):
+                    # Preserve the stored revision head but isolate an invalid cached
+                    # payload. A later valid higher revision can still repair this row.
                     continue
+                self._last_records[peer_id] = record
                 if not verified["revoked"]:
                     self._records[peer_id] = record
 
@@ -236,13 +261,21 @@ class BindingCache:
             _fail("INVALID_RECORD", "Records must be an array")
         staged = []
         seen: set[str] = set()
-        stored_records = {
-            peer_id: (revision, json.loads(record_json))
-            for peer_id, revision, record_json in (
-                self._store.get_transport_binding_records(self.namespace, self.fingerprint)
-                if self._store is not None else []
-            )
-        }
+        stored_records: dict[str, tuple[int, dict[str, Any] | None]] = {}
+        if self._store is not None:
+            for peer_id, revision, record_json in self._store.get_transport_binding_records(
+                self.namespace, self.fingerprint
+            ):
+                try:
+                    stored_record = json.loads(record_json)
+                    if (not isinstance(stored_record, dict)
+                            or not isinstance(stored_record.get("binding"), dict)
+                            or stored_record["binding"].get("peer_id") != peer_id
+                            or stored_record["binding"].get("revision") != revision):
+                        stored_record = None
+                except (json.JSONDecodeError, TypeError, ValueError):
+                    stored_record = None
+                stored_records[peer_id] = (revision, stored_record)
         for record in records:
             binding = record.get("binding") if isinstance(record, dict) else None
             peer_id = binding.get("peer_id") if isinstance(binding, dict) else None
@@ -296,3 +329,12 @@ class BindingCache:
                 self._records.pop(peer_id, None)
             else:
                 self._records[peer_id] = json.loads(json.dumps(record, ensure_ascii=False, allow_nan=False))
+
+        if len(self._records) > MAX_BINDING_RECORDS_PER_IDENTITY:
+            keep = set(sorted(
+                self._records,
+                key=lambda peer_id: (-self._revisions.get(peer_id, -1), peer_id),
+            )[:MAX_BINDING_RECORDS_PER_IDENTITY])
+            for peer_id in set(self._records) - keep:
+                self._records.pop(peer_id, None)
+                self._last_records.pop(peer_id, None)

@@ -73,7 +73,8 @@ export function DmChatPage({
     resolveSenderEncryptionKey,
     dmService,
     events,
-    isContactKnown
+    isContactKnown,
+    encryptionPublicKey: contact.encryptionPublicKey
   });
   const [draft, setDraft] = useState('');
   const [offlineNote, setOfflineNote] = useState('');
@@ -195,7 +196,7 @@ export function DmChatPage({
               <span className="chat-timestamp">
                 {new Date(message.createdAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
                 {message.direction === 'out' && message.delivery && (
-                  <> · {message.delivery === 'pending' ? 'Waiting to send' : 'Attempted'}</>
+                  <> · {message.delivery === 'pending' ? 'Waiting to send' : message.delivery === 'delivered' ? 'Delivered' : 'Attempted'}</>
                 )}
               </span>
               {!message.deleted && message.direction === 'out' && onDeleteMessage ? (
@@ -222,7 +223,7 @@ export function DmChatPage({
               setOfflineNote('');
             }}
             onKeyDown={handleKeyDown}
-            placeholder={noKey ? 'Connect to exchange encryption keys' : 'Message…'}
+            placeholder={noKey ? (connectionText === 'Connected' ? 'Waiting for encryption key…' : 'Connect to exchange encryption keys') : 'Message…'}
             autoComplete="off"
             disabled={!canSend}
             ariaLabel="Message"
@@ -244,7 +245,9 @@ export function DmChatPage({
       </div>
       {noKey && (
         <p className="dm-compose-note">
-          Connect with this peer once to exchange encryption keys before messaging.
+          {connectionText === 'Connected'
+            ? 'Connected. Waiting for this peer’s verified encryption key. Messaging will unlock automatically when it arrives.'
+            : 'Connect with this peer once to exchange encryption keys before messaging.'}
         </p>
       )}
       {offlineNote && <p className="dm-compose-note">{offlineNote}</p>}

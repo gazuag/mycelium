@@ -200,7 +200,8 @@ describe('DmChatPage', () => {
     const markup = renderPage();
 
     expect(markup).toContain('disabled=""');
-    expect(markup).toContain('Connect with this peer once to exchange encryption keys before messaging.');
+    expect(markup).toContain('Connected. Waiting for this peer’s verified encryption key. Messaging will unlock automatically when it arrives.');
+    expect(markup).toContain('Waiting for encryption key…');
   });
 
   it('blocks empty and over-limit drafts and displays the 4000-character counter', () => {

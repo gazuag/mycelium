@@ -1,4 +1,9 @@
 import { signString, signStringWithKey } from './identity';
+import {
+  TransportAddressPolicyError,
+  validateTransportAddress,
+  type TransportAddressPolicy
+} from './transport-address-policy';
 
 export const TRANSPORT_BINDING_DOMAIN = 'mycelium.transport-binding';
 export const TRANSPORT_BINDING_VERSION = 1;
@@ -125,7 +130,8 @@ function currentTime(now?: Date | number | string): number {
 async function validateBinding(
   value: unknown,
   expectedNamespace: string,
-  now?: Date | number | string
+  now?: Date | number | string,
+  addressPolicy: TransportAddressPolicy = 'any'
 ): Promise<CryptoKey> {
   const fields = [
     'domain', 'schema_version', 'network_namespace', 'mycelium_public_key',
@@ -165,10 +171,14 @@ async function validateBinding(
   for (const leaseValue of leases) {
     exactKeys(leaseValue, ['type', 'address', 'expires_at'], 'INVALID_ADDRESS_LEASE');
     const lease = leaseValue;
-    if (lease.type !== 'multiaddr' || typeof lease.address !== 'string' || lease.address.length > 2048
-      || !/^\/[\x21-\x7e]+\/p2p\/[A-Za-z0-9]+$/.test(lease.address)
-      || !lease.address.endsWith(`/p2p/${binding.peer_id}`)) {
-      return fail('PEER_ID_MISMATCH', 'Address must end in the binding Peer ID');
+    if (lease.type !== 'multiaddr' || typeof lease.address !== 'string') {
+      return fail('INVALID_ADDRESS_LEASE', 'Invalid address lease');
+    }
+    try {
+      validateTransportAddress(lease.address, binding.peer_id, addressPolicy);
+    } catch (error) {
+      if (error instanceof TransportAddressPolicyError) return fail(error.code, error.message);
+      throw error;
     }
     const leaseExpires = parseTimestamp(lease.expires_at, 'address lease expires_at');
     if (leaseExpires <= current || leaseExpires <= issued || leaseExpires > expires) {
@@ -213,13 +223,18 @@ export async function signTransportBinding(
 
 export async function verifyTransportBinding(
   value: unknown,
-  options: { namespace: string; highestSeenRevision: number; now?: Date | number | string }
+  options: {
+    namespace: string;
+    highestSeenRevision: number;
+    now?: Date | number | string;
+    addressPolicy?: TransportAddressPolicy;
+  }
 ): Promise<SignedTransportBinding> {
   exactKeys(value, ['binding', 'signature'], 'INVALID_RECORD');
   if (!Number.isSafeInteger(options.highestSeenRevision) || options.highestSeenRevision < -1) {
     return fail('INVALID_REVISION', 'highestSeenRevision must be -1 or a safe integer');
   }
-  const publicKey = await validateBinding(value.binding, options.namespace, options.now);
+  const publicKey = await validateBinding(value.binding, options.namespace, options.now, options.addressPolicy ?? 'any');
   const binding = value.binding as TransportBinding;
   if (binding.revision <= options.highestSeenRevision) return fail('STALE_REVISION', 'Binding revision is not newer than the stored revision');
   const signature = decodeBase64(value.signature, 'INVALID_SIGNATURE');

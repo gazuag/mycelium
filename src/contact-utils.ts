@@ -6,8 +6,19 @@ export function contactWithIdentityProfile(
   profile: IdentityObject,
   fingerprint: string
 ): Contact {
+  // Identity objects are validated before reaching this helper. Their embedded
+  // signing-key-bound encryption key is therefore a valid DM key source even
+  // when the initial PROFILE_UPDATE only carried authentication metadata.
+  const profileEncryptionKey = profile.payload.encryption_public_key;
+  const existingEncryptionKey = previous?.encryptionPublicKey;
+  const encryptionKeyChanged = Boolean(
+    previous?.encryptionKeyChanged
+    || (existingEncryptionKey && existingEncryptionKey !== profileEncryptionKey)
+  );
   return {
     ...previous,
+    encryptionPublicKey: existingEncryptionKey ?? profileEncryptionKey,
+    ...(encryptionKeyChanged ? { encryptionKeyChanged: true } : {}),
     publicKey: profile.author,
     fingerprint,
     displayName: profile.payload.display_name,

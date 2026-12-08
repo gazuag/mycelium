@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { deriveFingerprint, sha256, signString } from './crypto/identity';
+import { deriveFingerprint, publicKeysMatchByteForByte, sha256, signString } from './crypto/identity';
 import { decryptJsonPayload, encryptJsonPayload, type VaultBlob } from './crypto/key-vault';
 import {
   createPeerSignalEnvelope,
@@ -31,7 +31,23 @@ import {
   PeerConnectionCapacity,
   PeerRecoveryCoordinator
 } from './p2p/peer-recovery';
+import { BootstrapCoordinator } from './p2p/bootstrap-coordinator';
+import {
+  createPeerIntroductionsRequestPayload,
+  isInitialContactIntroductionPeer,
+  PEER_INTRODUCTIONS_MESSAGE_TTL_MS,
+  PEER_INTRODUCTIONS_SCHEMA_VERSION,
+  PeerIntroductionsGuard,
+  selectShareableBootstrapIntroductions,
+  selectShareablePeerIntroductions,
+  type PeerIntroductionsAuth
+} from './p2p/peer-introductions';
 import { PeerConnectionObjectTransport } from './p2p/object-transport';
+import {
+  canExchangePeerProfileData as canExchangePeerProfileDataForSession,
+  getPeerProfileSendMode,
+  isUnlistedExternalPeerSession
+} from './p2p/peer-profile-privacy';
 import {
   connectionObservationId,
   exportLocalObservations,
@@ -44,8 +60,10 @@ import {
   type PeerIdentityEvidence
 } from './p2p/local-observations';
 import { wrapFindTransport } from './object-layer/find-transport-adapter';
+import { selectP2PDiscoverySample } from './object-layer/recommendations';
 import { collectFindResults } from './object-layer/find-client';
 import { createDmEvents } from './object-layer/dm-events';
+import { buildDmDeliveryAckPacket, verifyDmDeliveryAck } from './object-layer/dm-delivery-ack';
 import { createInboxService } from './object-layer/inbox-service';
 import { createDmService } from './object-layer/dm-service';
 import { createOutboxService } from './object-layer/outbox-service';
@@ -53,12 +71,16 @@ import { createFeedRequestAdapter, type ProcessedFeedBatchHandler } from './obje
 import { contactWithIdentityProfile, dedupeContactsByFingerprint } from './contact-utils';
 import { DmUnreadProvider } from './hooks/useDmUnread';
 import { useReplyUnreadController } from './hooks/useReplyUnread';
-import { listConversations, previewConversation, type ConversationSummary } from './object-layer/conversations';
+import { listConversations, loadConversation, previewConversation, type ConversationSummary } from './object-layer/conversations';
 import { addEncryptionKeyBinding, createEncryptionKeyBinding, getContactEncryptionKey, verifyEncryptionKeyBinding } from './crypto/dm-crypto';
 import { appendBoundedLog, redactNetworkAddresses } from './diagnostics';
 import { filterTombstonedObjects, getFindQueryCriteria, prepareFindQueryPage } from './object-layer/transport';
 import { acceptPeerMetadata, ensureIdentityEncryptionKeyPair, loadCurrentIdentityBackupFields, loadIdentity, nextLocalMetadataSequence, parseIdentityMetadataSequence, saveIdentity, deleteIdentity, loadContacts, saveContact, deleteContact, clearContactWebPushCapabilityIfMatches, saveDiscoveryInteraction, loadDiscoveryInteractions, clearAllLocalData, loadProfile, loadInboxCursor, saveInboxCursor, loadInboxBackfillState, saveInboxBackfillState, loadFeedCursor, saveFeedCursor } from './storage/idb';
 import { fetchDiscovery, handleDiscoveryResult, publishObject, validateDiscoveryObjects } from './services/discovery';
+import { fetchBootstrapSources } from './services/bootstrap-sources';
+import { loadCachedTransportBindings } from './services/transport-binding-discovery';
+import { PINNED_BOOTSTRAP_ROOT_PUBLIC_KEY_BASE64_SPKI } from './services/bootstrap-release-trust';
+import { MAX_MANUAL_BINDING_BYTES } from './services/manual-bootstrap-binding-constants';
 import { AppHeader } from './components/AppHeader';
 import { WelcomeWizard } from './components/WelcomeWizard';
 import { HelpCenter } from './components/HelpCenter';
@@ -115,7 +137,7 @@ import {
   WEB_PUSH_STAGED_MESSAGE_TYPE,
   WEB_PUSH_STAGING_MAX_ENTRIES
 } from './services/web-push-inbox';
-import { acceptDeleteRequest, applyFindQueryLimit, buildFindPacket, buildFindResponseObjectsPacket, buildFindResponsePacket, buildForwardedFindPacket, buildLocalQueryCriteria, buildObjectBatchPacket, buildObjectStorePacket, buildTimeRangeFindPacket, createDeleteRequest, createLocalPostView, createObjectIdentity, createPostObjectPayload, createReplyObjectPayload, createSignedIdentityObject, createSignedObject, createSignedRecommendationObject, DELETE_REQUEST_OBJECT_TYPE, ensurePostChainCached, expandObjectsWithPostChains, filterDeletedPostViews, findLatestIdentityObjectsByConnectionQuery, findObjectsByFindQueryPage, findObject, findObjects, FindAggregation, forwardFindRequestToChild, getFindObjectIds, getLatestIdentityObject, getLatestIdentityObjects, hydratePostViews, IDENTITY_OBJECT_TYPE, IndexedDbLocalPostMetadataStore, IndexedDbObjectStore, IndexedDbOutboxStore, IndexedDbRecommendationSequenceStore, isDeleteRequest, isDeletionAwareObjectStore, loadPostAncestry, localPostMetadata, mergeLocalPostViews, postReplyTo, queryFeedPage, RecommendationIndex, receiveAndReplicate, receiveBatchAndReplicate, receiveObjectPacket, replicateObject, respondToFindPacket, selectFindPeers, selectFollowedPosts, selectRecommendationCandidates, sendFindPacketToConnectedPeer, sendObjectBatches, sendObjectToPeers, sendReplyToAuthor, shouldRetainFindRequestRoute, storeDiscoveredIdentityProfiles, storeRequestedIdentityProfile, syncFeedFromPeer, upsertLocalPostView, validateFindResponseObjects, validateIdentityObject, validateObject, type DeletionAwareObjectStore, type DeletionTombstone, type DistributedObject, type FeedCursor, type FeedPageMetadata, type FindResponsePacket, type IdentityObject, type LocalPostMetadataStore, type LocalPostView, type ObjectPacket, type ObjectStore, type PostAncestryResult, type PostChainResult, type PostMention, type PostObject, type PostParentResolver, type RecommendationSummary } from './object-layer';
+import { acceptDeleteRequest, applyFindQueryLimit, buildFindPacket, buildFindResponseObjectsPacket, buildFindResponsePacket, buildForwardedFindPacket, buildLocalQueryCriteria, buildObjectBatchPacket, buildObjectStorePacket, buildTimeRangeFindPacket, createDeleteRequest, createLocalPostView, createObjectIdentity, createPostObjectPayload, createReplyObjectPayload, createSignedIdentityObject, createSignedObject, createSignedRecommendationObject, DELETE_REQUEST_OBJECT_TYPE, ensurePostChainCached, expandObjectsWithPostChains, filterDeletedPostViews, findLatestIdentityObjectsByConnectionQuery, findObjectsByFindQueryPage, findObject, findObjects, FindAggregation, forwardFindRequestToChild, getFindObjectIds, getLatestIdentityObject, getLatestIdentityObjects, hydratePostViews, IDENTITY_OBJECT_TYPE, IndexedDbLocalPostMetadataStore, IndexedDbObjectStore, IndexedDbOutboxStore, IndexedDbRecommendationSequenceStore, isDeleteRequest, isDeletionAwareObjectStore, loadPostAncestry, localPostMetadata, mergeLocalPostViews, postReplyTo, queryFeedPage, RecommendationIndex, receiveAndReplicate, receiveBatchAndReplicate, receiveObjectPacket, replicateObject, respondToFindPacket, selectFindPeers, selectFollowedPosts, selectRecommendationCandidates, sendFindPacketToConnectedPeer, sendObjectBatches, sendObjectToPeers, sendReplyToAuthor, shouldRetainFindRequestRoute, storeDiscoveredIdentityProfiles, storeRequestedIdentityProfile, syncFeedFromPeer, upsertLocalPostView, validateFindResponseObjects, validateIdentityObject, validateObject, type DeletionAwareObjectStore, type DeletionTombstone, type DistributedObject, type FeedCursor, type FeedPageMetadata, type FindResponsePacket, type IdentityObject, type LocalPostMetadataStore, type LocalPostView, type ObjectPacket, type ObjectStore, type ObjectTransport, type PostAncestryResult, type PostChainResult, type PostMention, type PostObject, type PostParentResolver, type RecommendationSummary } from './object-layer';
 import { fingerprintToHumanName } from './utils/fingerprintNames';
 import { isIdentityProfilePicture, profilePictureDataUrl, type IdentityProfilePicture } from './utils/profile-picture';
 import { completeWelcomeOnboarding, prepareWelcomeOnboarding } from './utils/welcome-onboarding';
@@ -310,6 +332,10 @@ function isValidPeerFingerprint(value: string) {
   return isPeerFingerprint(value.trim());
 }
 
+function parseBootstrapEnvironmentList(value?: string): string[] {
+  return value?.split(',').map((entry) => entry.trim()).filter(Boolean) ?? [];
+}
+
 function observeValidatedObjectSupply(
   peerId: string,
   object: DistributedObject,
@@ -321,14 +347,28 @@ function observeValidatedObjectSupply(
 
 function App() {
   const peerManagersRef = useRef<Record<string, PeerConnectionManager>>({});
+  const browserLibp2pTransportRef = useRef<import('./p2p/browser-libp2p-transport').BrowserLibp2pTransport | null>(null);
+  const bootstrapCoordinatorRef = useRef<BootstrapCoordinator | null>(null);
+  const bootstrapCandidateIdsRef = useRef<string[]>([]);
+  const discoveryPostIdsRef = useRef<string[]>([]);
   const externalPeerManagersRef = useRef(new WeakSet<PeerConnectionManager>());
   const libp2pPreferredPeerIdsRef = useRef(new Set<string>());
   const libp2pFallbackPeerIdsRef = useRef(new Set<string>());
   const pendingLibp2pPeerIdsRef = useRef(new Set<string>());
+  const libp2pBindingRefreshReadyRef = useRef(false);
   const libp2pPeerConnectRef = useRef<((peerId: string) => Promise<boolean>) | null>(null);
   const libp2pRefreshContactsRef = useRef<(() => Promise<void>) | null>(null);
-  const libp2pRuntimeEnsureRef = useRef<((socket: WebSocket) => void) | null>(null);
+  const libp2pRefreshBootstrapRef = useRef<((fingerprint: string) => boolean) | null>(null);
+  const libp2pRuntimeEnsureRef = useRef<((socket?: WebSocket) => void) | null>(null);
   const authenticatedPeerManagersRef = useRef(new WeakSet<PeerConnectionManager>());
+  const authenticatedPeerPublicKeysRef = useRef(new WeakMap<PeerConnectionManager, string>());
+  const peerIntroductionsPacketHandlerRef = useRef<((peerId: string, manager: PeerConnectionManager, packet: MyceliumPacket) => void) | null>(null);
+  const queuedPeerIntroductionPacketsRef = useRef<Array<{
+    peerId: string;
+    manager: PeerConnectionManager;
+    packet: MyceliumPacket;
+  }>>([]);
+  const requestPeerIntroductionsRef = useRef<((peerId: string, manager: PeerConnectionManager) => void) | null>(null);
   const authenticatedPeerAuthorsRef = useRef<AuthenticatedPeerAuthorMap<PeerConnectionManager>>(new Map());
   const onlinePeerDiscoveryStartedRef = useRef(new WeakSet<PeerConnectionManager>());
   const onlinePeerDiscoveryRef = useRef<(() => Promise<void>) | null>(null);
@@ -484,6 +524,9 @@ function App() {
   });
   const [discoveryPosts, setDiscoveryPosts] = useState<LocalPostView[]>([]);
   const [discoveryOnboardingPosts, setDiscoveryOnboardingPosts] = useState<LocalPostView[]>([]);
+  discoveryPostIdsRef.current = [...new Set(
+    [...discoveryPosts, ...discoveryOnboardingPosts].map((post) => post.object.object_id)
+  )];
   const [discoveryOnboardingStatus, setDiscoveryOnboardingStatus] = useState<'loading' | 'ready' | 'unavailable'>('unavailable');
   const discoveryOnboardingRequestRef = useRef(0);
   const [discoveryReplyPosts, setDiscoveryReplyPosts] = useState<LocalPostView[]>([]);
@@ -1429,7 +1472,46 @@ function App() {
     findRequestRouteRef.current.delete(requestId);
   };
 
-  const handleObjectPacket = async (peerId: string, packet: ObjectPacket) => {
+  const sendDmDeliveryAcknowledgement = async (
+    peerId: string,
+    object: DistributedObject,
+    sourceManager?: object
+  ) => {
+    const localIdentity = identityRef.current;
+    const store = objectStoreRef.current;
+    const transport = objectTransportRef.current;
+    const manager = sourceManager as PeerConnectionManager | undefined;
+    if (!localIdentity || !store || !transport
+      || object.object_type !== 'mycelium.dm'
+      || object.recipient !== localIdentity.publicKey
+      || !await validateObject(object)
+      || !await store.get(object.object_id)
+      || !manager
+      || peerManagersRef.current[peerId] !== manager
+      || !authenticatedPeerManagersRef.current.has(manager)
+      || !manager.isDataChannelOpen()
+      || !transport.connectedPeers().includes(peerId)) return;
+
+    const authenticatedPublicKey = authenticatedPeerPublicKeysRef.current.get(manager);
+    if (!authenticatedPublicKey
+      || !publicKeysMatchByteForByte(authenticatedPublicKey, object.author)
+      || await deriveFingerprint(authenticatedPublicKey) !== peerId) return;
+
+    try {
+      const receipt = await buildDmDeliveryAckPacket(
+        localIdentity.id,
+        peerId,
+        object,
+        (unsigned) => signString(localIdentity.privateKey, canonicalize(unsigned))
+      );
+      await transport.send(peerId, receipt);
+      addLog('DM delivery acknowledgement sent');
+    } catch (error) {
+      addLog('DM delivery acknowledgement failed: ' + (error instanceof Error ? error.message : String(error)));
+    }
+  };
+
+  const handleObjectPacket = async (peerId: string, packet: ObjectPacket, sourceManager?: object) => {
     const store = objectStoreRef.current;
     if (!store) return;
     const now = Date.now();
@@ -1448,6 +1530,38 @@ function App() {
         addLog(`PHASE6 CACHE CLEANUP requestId=${seenRequestId} expiresAt=${expiresAt} now=${now}`);
         findRequestCacheRef.current.delete(seenRequestId);
       }
+    }
+    if (packet.type === 'DM_DELIVERY_ACK') {
+      const localIdentity = identityRef.current;
+      const manager = sourceManager as PeerConnectionManager | undefined;
+      const remotePublicKey = manager ? authenticatedPeerPublicKeysRef.current.get(manager) : undefined;
+      if (!localIdentity || !manager || !remotePublicKey
+        || peerManagersRef.current[peerId] !== manager
+        || !authenticatedPeerManagersRef.current.has(manager)
+        || !manager.isDataChannelOpen()) return;
+      const objectId = packet.payload?.object_id;
+      if (typeof objectId !== 'string' || !/^[0-9a-f]{64}$/.test(objectId)) return;
+      const original = await store.get(objectId);
+      if (!original
+        || original.object_type !== 'mycelium.dm'
+        || original.author !== localIdentity.publicKey
+        || original.recipient !== remotePublicKey) return;
+      const valid = await verifyDmDeliveryAck(packet, {
+        peerId,
+        localPeerId: localIdentity.id,
+        remotePublicKey,
+        object: original
+      });
+      if (!valid) {
+        addLog('Rejected invalid DM delivery acknowledgement from ' + peerId);
+        return;
+      }
+      const acknowledged = await outboxServiceRef.current?.acknowledge(objectId, peerId, new Date(packet.timestamp));
+      if (acknowledged) {
+        addLog('DM delivered acknowledgement received');
+        void refreshObjectStore();
+      }
+      return;
     }
     if (packet.type === 'FIND') {
       if (packet.payload.author_connected !== undefined
@@ -1788,16 +1902,26 @@ function App() {
       }
       return;
     }
+    const incomingDm = packet.type === 'OBJECT_STORE'
+      && packet.payload.object.object_type === 'mycelium.dm'
+      ? packet.payload.object
+      : null;
     const incomingPost = packet.type === 'OBJECT_STORE' && packet.payload.object.object_type === 'mycelium.post'
       ? packet.payload.object
       : null;
     const validIncomingPost = incomingPost ? await validateObject(incomingPost) : false;
     const stored = await receiveObjectPacket(packet, store);
+    if (incomingDm) {
+      await sendDmDeliveryAcknowledgement(peerId, incomingDm, sourceManager);
+    }
     if (packet.type === 'OBJECT_STORE' && stored) {
       observeValidatedObjectSupply(peerId, packet.payload.object, addLog);
     }
     if (packet.type === 'OBJECT_STORE' && packet.payload.object.object_type === IDENTITY_OBJECT_TYPE) {
-      await updateContactFromIdentityObject(packet.payload.object as IdentityObject);
+      await updateContactFromIdentityObject(
+        packet.payload.object as IdentityObject,
+        sourceManager ? { peerId, manager: sourceManager } : undefined
+      );
     }
     if (stored && packet.type === 'OBJECT_STORE' && isDeleteRequest(packet.payload.object)) {
       await handleAcceptedDeleteRequest(packet.payload.object);
@@ -1831,8 +1955,8 @@ function App() {
   useEffect(() => {
     const transport = objectTransportRef.current;
     if (!transport) return;
-    return transport.onPacket((peerId, packet) => {
-      void handleObjectPacket(peerId, packet).catch((error: unknown) => {
+    return transport.onPacket((peerId, packet, sourceManager) => {
+      void handleObjectPacket(peerId, packet, sourceManager).catch((error: unknown) => {
         addLog(`Failed to process object packet from ${peerId}: ${error instanceof Error ? error.message : String(error)}`);
       });
     });
@@ -2055,11 +2179,56 @@ function App() {
     return id.encryptionPublicKey ? addEncryptionKeyBinding(sequencedMetadata, id) : sequencedMetadata;
   };
 
+  const canPeerProfileDataForManager = (peerId: string, manager: object) => {
+    const activeManager = peerManagersRef.current[peerId];
+    const isActiveManager = activeManager !== undefined && manager === activeManager;
+    return canExchangePeerProfileDataForSession(
+      manager,
+      activeManager,
+      isActiveManager && externalPeerManagersRef.current.has(activeManager),
+      isActiveManager && activeManager.isDataChannelOpen(),
+      contactsRef.current.some((contact) => contact.fingerprint === peerId)
+    );
+  };
+
+  const peerProfileSendModeForManager = (peerId: string, manager: PeerConnectionManager) => {
+    const activeManager = peerManagersRef.current[peerId];
+    const isActiveManager = activeManager !== undefined && manager === activeManager;
+    return getPeerProfileSendMode(
+      manager,
+      activeManager,
+      isActiveManager && externalPeerManagersRef.current.has(activeManager),
+      isActiveManager && activeManager.isDataChannelOpen(),
+      contactsRef.current.some((contact) => contact.fingerprint === peerId)
+    );
+  };
+
   const sendPeerMetadata = async (manager: PeerConnectionManager, peerId: string, followingOverride?: boolean) => {
+    const initialMode = peerProfileSendModeForManager(peerId, manager);
+    if (initialMode === 'none') return false;
     try {
-      manager.sendMetadata(await buildPeerMetadata(peerId, followingOverride));
+      const sendFullProfile = async () => {
+        const metadata = await buildPeerMetadata(peerId, followingOverride);
+        if (peerProfileSendModeForManager(peerId, manager) !== 'full') return false;
+        manager.sendMetadata(metadata);
+        return true;
+      };
+      if (initialMode === 'full') return await sendFullProfile();
+
+      const localIdentity = identityRef.current;
+      if (!localIdentity) throw new Error('Local identity is unavailable.');
+      if (await deriveFingerprint(localIdentity.publicKey) !== localIdentity.id) {
+        throw new Error('Local identity peer ID does not match its public key.');
+      }
+      const sequence = await nextLocalMetadataSequence();
+      const currentMode = peerProfileSendModeForManager(peerId, manager);
+      if (currentMode === 'full') return await sendFullProfile();
+      if (currentMode !== 'authentication') return false;
+      await manager.sendAuthenticationProfile(localIdentity.publicKey, sequence);
+      return true;
     } catch (error) {
       addLog(`Profile metadata was not sent: ${describePeerMetadataPreparationFailure(error)}`);
+      return false;
     }
   };
 
@@ -2155,25 +2324,45 @@ function App() {
     }));
   };
 
-  const sendCachedIdentityProfiles = async (peerId: string) => {
+  const sendCachedIdentityProfiles = async (peerId: string, manager: PeerConnectionManager) => {
     const store = objectStoreRef.current;
     const transport = objectTransportRef.current;
     const localIdentity = identityRef.current;
-    if (!store || !transport || !localIdentity || !transport.connectedPeers().includes(peerId)) return;
+    if (!store || !transport || !localIdentity
+      || !canPeerProfileDataForManager(peerId, manager)
+      || !transport.connectedPeers().includes(peerId)) return;
     const profiles = await getLatestIdentityObjects(store);
-    if (profiles.length === 0) return;
+    if (profiles.length === 0 || !canPeerProfileDataForManager(peerId, manager)) return;
     const signer: PacketSigner = (packet) => signString(localIdentity.privateKey, canonicalize(packet));
+    const profileTransport: ObjectTransport = {
+      connectedPeers: () => canPeerProfileDataForManager(peerId, manager)
+        ? transport.connectedPeers().filter((connectedPeer) => connectedPeer === peerId)
+        : [],
+      send: async (targetPeerId, packet) => {
+        if (targetPeerId !== peerId || !canPeerProfileDataForManager(peerId, manager)) {
+          throw new Error('Profile exchange session is no longer eligible');
+        }
+        await transport.send(targetPeerId, packet);
+      },
+      onPacket: transport.onPacket.bind(transport)
+    };
     const sentCount = await sendObjectBatches(
       localIdentity.id,
       peerId,
       profiles,
-      transport,
+      profileTransport,
       signer
     );
     addLog(`Exchanged ${sentCount} cached signed profile objects with ${peerId}`);
   };
 
-  const updateContactFromIdentityObject = async (object: IdentityObject) => {
+  const updateContactFromIdentityObject = async (
+    object: IdentityObject,
+    sourceSession?: { peerId: string; manager: object }
+  ) => {
+    const mayUpdateContact = () => !sourceSession
+      || canPeerProfileDataForManager(sourceSession.peerId, sourceSession.manager);
+    if (!mayUpdateContact()) return;
     if (!(await validateIdentityObject(object))) return;
     const store = objectStoreRef.current;
     const latest = store
@@ -2182,6 +2371,7 @@ function App() {
     if (!latest) return;
 
     const fingerprint = await deriveFingerprint(latest.author);
+    if (!mayUpdateContact()) return;
     const previous = contactsRef.current.find((contact) =>
       contact.fingerprint === fingerprint || contact.publicKey === latest.author
     );
@@ -2203,7 +2393,7 @@ function App() {
     manager: PeerConnectionManager,
     publicKey: string
   ) => {
-    if (!manager.isDataChannelOpen() || peerManagersRef.current[peerId] !== manager) return;
+    if (!canPeerProfileDataForManager(peerId, manager)) return;
     const cachedContactProfile = contactsRef.current.find((contact) => contact.fingerprint === peerId)?.identityObject;
     if (cachedContactProfile
       && !isObjectExpired(cachedContactProfile)
@@ -2220,7 +2410,7 @@ function App() {
       return;
     }
 
-    if (!manager.isDataChannelOpen() || peerManagersRef.current[peerId] !== manager) return;
+    if (!canPeerProfileDataForManager(peerId, manager)) return;
     try {
       if (await manager.requestIdentityProfile(createPacketId())) {
         addLog(`Requested signed identity profile from ${peerId}`);
@@ -2329,7 +2519,7 @@ function App() {
     manager: PeerConnectionManager,
     candidate: unknown
   ) => {
-    if (peerManagersRef.current[peerId] !== manager || !manager.isDataChannelOpen()) return;
+    if (!canPeerProfileDataForManager(peerId, manager)) return;
     if (candidate === null) {
       addLog(`Peer ${peerId} has no signed identity profile to share`);
       return;
@@ -2352,7 +2542,7 @@ function App() {
       addLog(`Rejected signed identity profile from ${peerId}: invalid profile or signing author mismatch`);
       return;
     }
-    await updateContactFromIdentityObject(profile);
+    await updateContactFromIdentityObject(profile, { peerId, manager });
     addLog(`Stored signed identity profile from ${peerId}`);
   };
 
@@ -2402,12 +2592,26 @@ function App() {
     manager: PeerConnectionManager
   ) => {
     if (peerManagersRef.current[peerId] !== manager || !manager.isDataChannelOpen()) return;
+    const rawMetadataPublicKey = metadata?.publicKey;
+    const expectedRemotePublicKey = manager.getExpectedRemotePublicKey();
+    if (externalPeerManagersRef.current.has(manager)
+      && (typeof rawMetadataPublicKey !== 'string'
+        || !expectedRemotePublicKey
+        || !publicKeysMatchByteForByte(rawMetadataPublicKey, expectedRemotePublicKey))) {
+      addLog(`Rejected libp2p profile key that does not match the signed transport binding for ${peerId}`);
+      return;
+    }
     const metadataPublicKey = typeof metadata?.publicKey === 'string' && metadata.publicKey.trim()
       ? metadata.publicKey.trim()
       : undefined;
     if (!metadataPublicKey) return;
     authenticatedPeerManagersRef.current.add(manager);
+    if (typeof rawMetadataPublicKey === 'string') {
+      authenticatedPeerPublicKeysRef.current.set(manager, rawMetadataPublicKey);
+    }
     recordAuthenticatedPeerAuthor(authenticatedPeerAuthorsRef.current, peerId, manager, metadataPublicKey);
+    requestPeerIntroductionsRef.current?.(peerId, manager);
+    if (!canPeerProfileDataForManager(peerId, manager)) return;
     if (!onlinePeerDiscoveryStartedRef.current.has(manager)) {
       onlinePeerDiscoveryStartedRef.current.add(manager);
       void onlinePeerDiscoveryRef.current?.().catch((error: unknown) => {
@@ -2421,6 +2625,7 @@ function App() {
       && await verifyEncryptionKeyBinding(binding)
       ? binding.encryption_public_key
       : undefined;
+    if (!canPeerProfileDataForManager(peerId, manager)) return;
     const result = await acceptPeerMetadata(
       metadataPublicKey,
       peerId,
@@ -2440,6 +2645,7 @@ function App() {
       }
       return;
     }
+    if (!canPeerProfileDataForManager(peerId, manager)) return;
     if (result.encryptionKeyChanged) {
       console.warn(`Peer encryption key changed for ${peerId}; keeping previously trusted key`);
     }
@@ -2661,7 +2867,15 @@ function App() {
     addLog(`Received ${count} posts from peer ${peerId} at ${new Date(now).toISOString()} (${elapsed})`);
   };
 
-  const ensurePeerManager = (peerId: string, externalTransport = false) => {
+  const ensurePeerManager = (
+    peerId: string,
+    externalTransport = false,
+    expectedRemotePublicKey?: string
+  ) => {
+    if (externalTransport && !expectedRemotePublicKey) {
+      addLog(`Ignoring libp2p session setup without a verified binding key for ${peerId}`);
+      return null;
+    }
     if (!identity?.id || peerId === identity.id) {
       if (peerId === identity?.id) addLog(`Ignoring self peer manager request for ${peerId}`);
       return null;
@@ -2669,7 +2883,9 @@ function App() {
     const existing = peerManagersRef.current[peerId];
     if (existing) {
       const existingIsExternal = externalPeerManagersRef.current.has(existing);
-      if (existingIsExternal === externalTransport && !existing.needsReplacement()) {
+      const expectedKeyMatches = !externalTransport
+        || existing.getExpectedRemotePublicKey() === expectedRemotePublicKey;
+      if (existingIsExternal === externalTransport && expectedKeyMatches && !existing.needsReplacement()) {
         return existing;
       }
       if (existing.isDataChannelOpen() || existing.isNegotiating() || activePeerAttemptsRef.current.has(peerId)) {
@@ -2757,11 +2973,12 @@ function App() {
           }
           throw error;
         }
+        await sendDmDeliveryAcknowledgement(peer, object, manager);
         if (stored) {
           observeValidatedObjectSupply(peer, object, addLog);
         }
         if (object.object_type === IDENTITY_OBJECT_TYPE) {
-          await updateContactFromIdentityObject(object as IdentityObject);
+          await updateContactFromIdentityObject(object as IdentityObject, { peerId: peer, manager });
         }
         if (!stored) {
           if (object.object_type === 'mycelium.post' && await validateObject(object)) {
@@ -2805,7 +3022,10 @@ function App() {
           peer,
           packet,
           (authenticatedMetadata) => handlePeerMetadata(peer, authenticatedMetadata, manager),
-          (failure) => addLog(`Rejected unauthenticated profile metadata from ${peer}: ${failure}`)
+          (failure) => addLog(`Rejected unauthenticated profile metadata from ${peer}: ${failure}`),
+          externalPeerManagersRef.current.has(manager)
+            ? manager.getExpectedRemotePublicKey()
+            : undefined
         );
         if (!accepted) return;
       },
@@ -2889,7 +3109,7 @@ function App() {
             }
             for (const object of objects) {
               if (object.object_type === IDENTITY_OBJECT_TYPE) {
-                await updateContactFromIdentityObject(object as IdentityObject);
+                await updateContactFromIdentityObject(object as IdentityObject, { peerId: peer, manager });
               }
             }
             const newlyAcceptedDeleteRequests = objects.filter((object, index) => (
@@ -2962,14 +3182,21 @@ function App() {
             .catch((error: unknown) => addLog(`Failed to record connection to ${peer}: ${error instanceof Error ? error.message : String(error)}`));
         }
         settlePeerRecoveryAttempt(peer, true);
-        await addKnownPeer(peer);
+        const connectedManager = peerManagersRef.current[peer];
+        if (connectedManager && !isUnlistedExternalPeerSession(
+          connectedManager,
+          peerManagersRef.current[peer],
+          externalPeerManagersRef.current.has(connectedManager),
+          contactsRef.current.some((contact) => contact.fingerprint === peer)
+        )) {
+          await addKnownPeer(peer);
+        }
         setDataChannelOpen(true);
         setActivePeerId(peer);
         updateContactStateAndPersist(peer, { connected: true, lastSeen: new Date().toISOString() });
         peerRecoveryRef.current?.notifyConnectivityChanged();
         inboxServiceRef.current?.notifyPeerConnected();
         void dmServiceRef.current?.flushOutbox();
-        const connectedManager = peerManagersRef.current[peer];
         addLog(`Peer ${peer} data channel open`);
         addLog(`Peer ${peer} connected (initiated by ${connectedManager?.didInitiateConnection() ? 'us' : 'them'})`);
         clearPeerWaitingInterval(peer);
@@ -2978,7 +3205,7 @@ function App() {
         if (connectedManager) {
           await sendPeerMetadata(connectedManager, peer);
           try {
-            await sendCachedIdentityProfiles(peer);
+            await sendCachedIdentityProfiles(peer, connectedManager);
           } catch (error) {
             addLog(`Cached profile exchange failed for ${peer}: ${error instanceof Error ? error.message : String(error)}`);
           }
@@ -3037,7 +3264,9 @@ function App() {
         const manager = peerManagersRef.current[peer];
         if (manager) {
           void sendPeerMetadata(manager, peer)
-            .then(() => addLog(`Sent profile to ${peer} (on request)`))
+            .then((sent) => {
+              if (sent) addLog(`Sent profile to ${peer} (on request)`);
+            })
             .catch((error: unknown) => addLog(`Failed to send profile to ${peer}: ${error instanceof Error ? error.message : String(error)}`));
         }
       },
@@ -3045,24 +3274,52 @@ function App() {
       undefined,
       undefined,
       (peer, packet) => {
-        objectTransportRef.current?.handlePacket(peer, packet);
+        objectTransportRef.current?.handlePacket(peer, packet, manager);
       },
       (peer, requestId) => {
         if (!isCurrentManager(peer)) return;
         const store = objectStoreRef.current;
         const localIdentity = identityRef.current;
         const currentManager = peerManagersRef.current[peer];
-        if (!store || !localIdentity || currentManager !== manager || !manager.isDataChannelOpen()) return;
+        if (!store || !localIdentity || currentManager !== manager
+          || !canPeerProfileDataForManager(peer, manager)) return;
         void getLatestIdentityObject(store, localIdentity.publicKey)
-          .then((profile) => manager.sendIdentityProfileResponse(requestId, profile))
-          .then(() => addLog(`Sent signed identity profile response to ${peer}`))
+          .then((profile) => {
+            if (!canPeerProfileDataForManager(peer, manager)) return false;
+            return manager.sendIdentityProfileResponse(requestId, profile).then(() => true);
+          })
+          .then((sent) => {
+            if (sent) addLog(`Sent signed identity profile response to ${peer}`);
+          })
           .catch((error: unknown) => addLog(`Failed to send signed identity profile to ${peer}: ${error instanceof Error ? error.message : String(error)}`));
       },
       (peer, _requestId, candidate) => {
         void handleIdentityProfileResponse(peer, manager, candidate)
           .catch((error: unknown) => addLog(`Failed to process signed identity profile from ${peer}: ${error instanceof Error ? error.message : String(error)}`));
       },
-      { externalTransport }
+      {
+        externalTransport,
+        ...(externalTransport && expectedRemotePublicKey ? { expectedRemotePublicKey } : {}),
+        onPeerIntroductionsPacket: (peer, packet) => {
+          const handler = peerIntroductionsPacketHandlerRef.current;
+          if (handler) {
+            handler(peer, manager, packet);
+            return;
+          }
+          const authenticatedPublicKey = authenticatedPeerPublicKeysRef.current.get(manager);
+          const packetBytes = new TextEncoder().encode(JSON.stringify(packet)).byteLength;
+          if (import.meta.env.VITE_BOOTSTRAP_PEER_INTRODUCTIONS_ENABLED === 'true'
+            && isCurrentManager(peer)
+            && externalPeerManagersRef.current.has(manager)
+            && authenticatedPeerManagersRef.current.has(manager)
+            && manager.isDataChannelOpen()
+            && authenticatedPublicKey === manager.getExpectedRemotePublicKey()
+            && packetBytes <= 32 * 1024
+            && queuedPeerIntroductionPacketsRef.current.length < 128) {
+            queuedPeerIntroductionPacketsRef.current.push({ peerId: peer, manager, packet });
+          }
+        }
+      }
     );
 
     if (externalTransport) externalPeerManagersRef.current.add(manager);
@@ -3079,8 +3336,18 @@ function App() {
   ) => {
     if (!identity?.id || peerId === identity.id || socket.readyState !== WebSocket.OPEN) return;
     if (import.meta.env.VITE_LIBP2P_RUNTIME_ENABLED === 'true'
+      && !libp2pBindingRefreshReadyRef.current) {
+      pendingLibp2pPeerIdsRef.current.add(peerId);
+      addLog(`Peer ${peerId} connection deferred until signed libp2p transport bindings are resolved`);
+      return;
+    }
+    if (import.meta.env.VITE_LIBP2P_RUNTIME_ENABLED === 'true'
       && libp2pPreferredPeerIdsRef.current.has(peerId)
       && !libp2pFallbackPeerIdsRef.current.has(peerId)) {
+      if (libp2pRefreshBootstrapRef.current?.(peerId)) {
+        settlePeerRecoveryAttempt(peerId, false);
+        return;
+      }
       const refresh = libp2pRefreshContactsRef.current;
       if (refresh) {
         window.setTimeout(() => {
@@ -3208,7 +3475,15 @@ function App() {
     const localIdentity = identityRef.current;
     const store = objectStoreRef.current;
     const objectTransport = objectTransportRef.current;
-    if (!localIdentity || !store || !objectTransport || objectTransport.connectedPeers().length === 0) return [];
+    if (!localIdentity || !store || !objectTransport) return [];
+    let connectedPeers = objectTransport.connectedPeers();
+    for (let attempt = 0; connectedPeers.length === 0 && attempt < 8; attempt += 1) {
+      await new Promise((resolve) => window.setTimeout(resolve, 125));
+      if (identityRef.current !== localIdentity || objectStoreRef.current !== store
+        || objectTransportRef.current !== objectTransport) return [];
+      connectedPeers = objectTransport.connectedPeers();
+    }
+    if (connectedPeers.length === 0) return [];
 
     const findTransport = wrapFindTransport({
       objectTransport,
@@ -3615,6 +3890,12 @@ function App() {
           setSignallingStatus('disabled');
           return;
         }
+        if (status === 'connected' && import.meta.env.VITE_LIBP2P_RUNTIME_ENABLED === 'true') {
+          // A peer-list packet can arrive immediately after the WebSocket opens.
+          // Hold new legacy WebRTC attempts until the signed libp2p bindings have
+          // been refreshed for this signalling session.
+          libp2pBindingRefreshReadyRef.current = false;
+        }
         setSignallingStatus(status);
         addLog(`Signalling server status: ${status}`);
         if (status === 'closed') cancelPendingPeerNegotiations();
@@ -3657,27 +3938,49 @@ function App() {
     if (!identity || !contactsLoaded) return;
 
     let active = true;
+    const peerIntroductionsEnabled = import.meta.env.VITE_BOOTSTRAP_PEER_INTRODUCTIONS_ENABLED === 'true';
+    let initialContactFingerprints = new Set<string>();
+    let peerIntroductionsGuard: PeerIntroductionsGuard | null = null;
+    let shareableBootstrapRecords: import('./crypto/transport-binding').SignedTransportBinding[] = [];
+    const introducedRecords = new Map<string, import('./crypto/transport-binding').SignedTransportBinding>();
+    const pendingPeerIntroductionRequests = new Map<PeerConnectionManager, {
+      requestId: string;
+      expiresAt: number;
+      timer: number;
+    }>();
+    const requestedPeerIntroductionManagers = new WeakSet<PeerConnectionManager>();
     let startPromise: Promise<void> | null = null;
     let refreshContacts: (() => Promise<void>) | null = null;
+    let bindingPublishedLogWritten = false;
     let transport: import('./p2p/browser-libp2p-transport').BrowserLibp2pTransport | null = null;
     let sessions: import('./p2p/libp2p-peer-session').BrowserLibp2pPeerSessionAdapter | null = null;
     let stopPromise: Promise<void> | null = null;
     let bindingRefreshInterval: number | null = null;
+    let bootstrapRefreshTimer: number | null = null;
+    let bootstrapCoordinator: BootstrapCoordinator | null = null;
     let refreshInFlight = false;
     let refreshPending = false;
-    const bindingByTransportPeer = new Map<string, {
+    type TransportBindingCandidate = {
       fingerprint: string;
       record: import('./crypto/transport-binding').SignedTransportBinding;
-    }>();
+    };
+    const bindingByTransportPeer = new Map<string, TransportBindingCandidate[]>();
+    const bootstrapBindingByTransportPeer = new Map<string, TransportBindingCandidate[]>();
     const recordsByFingerprint = new Map<string, import('./crypto/transport-binding').SignedTransportBinding>();
+    const bootstrapRecordsByFingerprint = new Map<string, import('./crypto/transport-binding').SignedTransportBinding>();
     let hasActiveAddressLease: (record: import('./crypto/transport-binding').SignedTransportBinding) => boolean;
 
     const stop = () => {
       if (stopPromise) return stopPromise;
       const stoppingSessions = sessions;
       const stoppingTransport = transport;
+      const stoppingCoordinator = bootstrapCoordinator;
       sessions = null;
       transport = null;
+      bootstrapCoordinator = null;
+      if (browserLibp2pTransportRef.current === stoppingTransport) browserLibp2pTransportRef.current = null;
+      if (bootstrapCoordinatorRef.current === stoppingCoordinator) bootstrapCoordinatorRef.current = null;
+      stoppingCoordinator?.stop();
       const pendingStop = (async () => {
         try {
           await stoppingSessions?.stop();
@@ -3691,7 +3994,10 @@ function App() {
       return stopPromise;
     };
 
-    const start = async (initialSocket: WebSocket) => {
+    const start = async (initialSocket?: WebSocket) => {
+      initialContactFingerprints = new Set(contactsRef.current
+        .map((contact) => contact.fingerprint)
+        .filter((fingerprint) => isValidPeerFingerprint(fingerprint)));
       const [transportModule, sessionModule] = await Promise.all([
         import('./p2p/browser-libp2p-transport'),
         import('./p2p/libp2p-peer-session')
@@ -3709,13 +4015,17 @@ function App() {
         namespace: networkNamespace,
         ...(localTestNodeFactory ? { createNode: localTestNodeFactory } : {})
       });
+      browserLibp2pTransportRef.current = transport;
       addLog('Starting additive browser libp2p transport runtime');
       const started = await transport.start(initialSocket);
       if (!active) return;
       if (started.published) {
-        addLog(`Browser libp2p transport ready and binding published for ${started.peerId}`);
+        bindingPublishedLogWritten = true;
+        addLog('Browser libp2p transport ready and binding published for ' + started.peerId);
+      } else if (transport.getLocalBinding()) {
+        addLog('Browser libp2p node ' + started.peerId + ' is running with a signed local binding; discovery publication is deferred');
       } else {
-        addLog(`Browser libp2p node ${started.peerId} is running in direct-dial-only mode; no relay address is published`);
+        addLog('Browser libp2p node ' + started.peerId + ' is running in direct-dial-only mode; no relay address is published');
       }
 
       const node = transport.getNode();
@@ -3724,18 +4034,52 @@ function App() {
       const sessionNode = localTestHelpers
         ? localTestHelpers.createLocalBrowserSessionNode(node)
         : node;
-      sessions = new sessionModule.BrowserLibp2pPeerSessionAdapter(sessionNode, relayMultiaddr ?? undefined, { namespace: networkNamespace });
-      await sessions.start(async (transportPeerId, channel) => {
-        let binding = bindingByTransportPeer.get(transportPeerId);
-        for (let retry = 0; !binding && retry < 20 && active; retry += 1) {
-          await new Promise((resolve) => window.setTimeout(resolve, 250));
-          binding = bindingByTransportPeer.get(transportPeerId);
+      sessions = new sessionModule.BrowserLibp2pPeerSessionAdapter(
+        sessionNode,
+        relayMultiaddr ?? undefined,
+        {
+          namespace: networkNamespace,
+          addressPolicy: import.meta.env.VITE_LIBP2P_TEST_ADDRESS_POLICY === 'public'
+            ? 'public'
+            : localTestHelpers ? 'local' : 'public',
+          getLocalBinding: () => transport?.getLocalBinding() ?? null,
+          onAuthenticatedBinding: async (record) => {
+            if (!hasActiveAddressLease(record)) {
+              throw new Error('Authenticated peer supplied a revoked or expired transport binding');
+            }
+            const fingerprint = record.binding.mycelium_fingerprint;
+            const scope = fingerprint + '\\0' + record.binding.peer_id;
+            const existing = introducedRecords.get(scope);
+            if (existing && record.binding.revision === existing.binding.revision
+              && (record.signature !== existing.signature
+                || canonicalize(record.binding) !== canonicalize(existing.binding))) {
+              throw new Error('Authenticated peer supplied conflicting signed bindings at the same revision');
+            }
+            if (!existing || record.binding.revision > existing.binding.revision) {
+              introducedRecords.set(scope, structuredClone(record));
+            }
+          }
         }
-        if (!binding) throw new Error('Incoming libp2p session has no previously verified Mycelium transport binding');
-        if (!hasActiveAddressLease(binding.record)) {
-          throw new Error('Incoming libp2p session uses a revoked or expired transport binding');
+      );
+      await sessions.start(async (transportPeerId, channel, _connection, remoteBinding) => {
+        if (remoteBinding.binding.peer_id !== transportPeerId || !hasActiveAddressLease(remoteBinding)) {
+          throw new Error('Incoming libp2p session has an invalid or expired signed transport binding');
         }
-        const { fingerprint } = binding;
+        const fingerprint = remoteBinding.binding.mycelium_fingerprint;
+        const knownBindings = [
+          ...(bindingByTransportPeer.get(transportPeerId) ?? []),
+          ...(bootstrapBindingByTransportPeer.get(transportPeerId) ?? []),
+          ...[...introducedRecords.values()]
+            .filter((record) => record.binding.peer_id === transportPeerId)
+            .map((record) => ({ fingerprint: record.binding.mycelium_fingerprint, record }))
+        ];
+        if (knownBindings.some((candidate) => candidate.fingerprint !== fingerprint)) {
+          throw new Error('Incoming libp2p session conflicts with a previously verified transport identity');
+        }
+        const highestKnownRevision = Math.max(-1, ...knownBindings.map(({ record }) => record.binding.revision));
+        if (remoteBinding.binding.revision < highestKnownRevision) {
+          throw new Error('Incoming libp2p session presented a stale transport-binding revision');
+        }
         if (blockedPeersRef.current.has(fingerprint) || fingerprint === identity.id) {
           throw new Error('Incoming libp2p session belongs to a blocked or local Mycelium identity');
         }
@@ -3746,7 +4090,7 @@ function App() {
         if (existing && !externalPeerManagersRef.current.has(existing)) {
           closeAndRemoveAuthenticatedPeerManager(fingerprint, existing);
         }
-        const manager = ensurePeerManager(fingerprint, true);
+        const manager = ensurePeerManager(fingerprint, true, remoteBinding.binding.mycelium_public_key);
         if (!manager) throw new Error('Could not allocate an application peer manager for the incoming libp2p session');
         if (!startPeerAttemptTimeout(fingerprint, 30_000, 'inbound')) {
           if (!manager.isDataChannelOpen()) closeAndRemoveAuthenticatedPeerManager(fingerprint, manager);
@@ -3754,15 +4098,51 @@ function App() {
         }
         manager.attachExternalDataChannel(fingerprint, channel);
         settlePeerRecoveryAttempt(fingerprint, true);
-        addLog(`Accepted verified libp2p transport session for Mycelium peer ${fingerprint}`);
+        void discoverConnectedPeerProfiles().catch((error: unknown) => {
+          addLog('Authenticated peer profile discovery failed: ' + (error instanceof Error ? error.message : String(error)));
+        });
+        addLog('Accepted self-authenticated libp2p transport session for Mycelium peer ' + fingerprint);
+        void bootstrapCoordinator?.refresh().catch((error: unknown) => {
+          addLog('Authenticated peer binding refresh failed: ' + (error instanceof Error ? error.message : String(error)));
+        });
       });
 
       const connectingPeerIds = new Set<string>();
-      const connectPeer = async (fingerprint: string): Promise<boolean> => {
+      const connectPeer = async (fingerprint: string, bootstrapInitiator = false): Promise<boolean> => {
         if (connectingPeerIds.has(fingerprint)) return false;
         connectingPeerIds.add(fingerprint);
         try {
-          const record = recordsByFingerprint.get(fingerprint);
+          const contactRecord = recordsByFingerprint.get(fingerprint);
+          const bootstrapRecord = bootstrapRecordsByFingerprint.get(fingerprint);
+          const activeContactRecord = contactRecord && hasActiveAddressLease(contactRecord)
+            ? contactRecord
+            : undefined;
+          const activeBootstrapRecord = bootstrapRecord && hasActiveAddressLease(bootstrapRecord)
+            ? bootstrapRecord
+            : undefined;
+          let record = activeContactRecord ?? activeBootstrapRecord;
+          if (activeContactRecord && activeBootstrapRecord) {
+            if (activeContactRecord.binding.peer_id === activeBootstrapRecord.binding.peer_id) {
+              record = activeBootstrapRecord.binding.revision > activeContactRecord.binding.revision
+                ? activeBootstrapRecord
+                : activeContactRecord;
+            } else {
+              const now = Date.now();
+              const latestActiveLeaseExpiry = (candidate: NonNullable<typeof activeContactRecord>) => Math.max(
+                0,
+                ...candidate.binding.address_leases
+                  .map((lease) => Date.parse(lease.expires_at))
+                  .filter((expiry) => Number.isFinite(expiry) && expiry > now)
+              );
+              const rankedRecords = [activeContactRecord, activeBootstrapRecord].sort((left, right) => (
+                latestActiveLeaseExpiry(right) - latestActiveLeaseExpiry(left)
+                || Date.parse(right.binding.expires_at) - Date.parse(left.binding.expires_at)
+                || Date.parse(right.binding.issued_at) - Date.parse(left.binding.issued_at)
+                || left.binding.peer_id.localeCompare(right.binding.peer_id)
+              ));
+              record = rankedRecords[0];
+            }
+          }
           if (!active || !record || !hasActiveAddressLease(record)
             || blockedPeersRef.current.has(fingerprint) || fingerprint === identity.id) {
             settlePeerRecoveryAttempt(fingerprint, false);
@@ -3773,9 +4153,28 @@ function App() {
             settlePeerRecoveryAttempt(fingerprint, true);
             return true;
           }
+          if (objectTransportRef.current?.connectedPeers().includes(fingerprint)) {
+            settlePeerRecoveryAttempt(fingerprint, true);
+            return true;
+          }
+          if (activePeerAttemptsRef.current.has(fingerprint)
+            || current?.isDataChannelOpen()
+            || current?.isNegotiating()) {
+            return false;
+          }
+          if (sessions?.hasSessionForTransportPeer(record.binding.peer_id)) {
+            return false;
+          }
           if (libp2pFallbackPeerIdsRef.current.has(fingerprint)
             && current && !externalPeerManagersRef.current.has(current)
             && (current.isDataChannelOpen() || current.isNegotiating())) {
+            settlePeerRecoveryAttempt(fingerprint, false);
+            return false;
+          }
+          if ((peerCapacityRef.current?.getOccupiedCount()
+            ?? objectTransportRef.current?.connectedPeers().length
+            ?? 0) >= DEFAULT_PREFERRED_CONNECTION_TARGET) {
+            addLog(`Libp2p session to ${fingerprint} deferred: preferred connection target is full`);
             settlePeerRecoveryAttempt(fingerprint, false);
             return false;
           }
@@ -3793,16 +4192,22 @@ function App() {
             && Number.isFinite(Date.parse(lease.expires_at))
             && Date.parse(lease.expires_at) > Date.now()
           );
-          if (!sessions.shouldInitiate(record.binding.peer_id, remoteHasActiveDirectListener)) {
-            addLog(`Libp2p connection to ${fingerprint} deferred: remote transport peer is the designated dialer`);
+          const discoveryUnavailable = signallingSocketRef.current?.readyState !== WebSocket.OPEN;
+          const forceBootstrapInitiation = bootstrapInitiator && discoveryUnavailable;
+          if (!forceBootstrapInitiation
+            && !sessions.shouldInitiate(record.binding.peer_id, remoteHasActiveDirectListener)) {
+            addLog('Libp2p connection to ' + fingerprint + ' deferred: remote transport peer is the designated dialer');
             settlePeerRecoveryAttempt(fingerprint, false);
             return false;
+          }
+          if (forceBootstrapInitiation) {
+            addLog('Using the signed bootstrap seed to initiate a server-independent connection to ' + fingerprint);
           }
           if (!startPeerAttemptTimeout(fingerprint, 30_000, 'outbound')) {
             addLog(`Libp2p session to ${fingerprint} deferred: application peer capacity is full`);
             return false;
           }
-          const manager = ensurePeerManager(fingerprint, true);
+          const manager = ensurePeerManager(fingerprint, true, record.binding.mycelium_public_key);
           if (!manager) {
             settlePeerRecoveryAttempt(fingerprint, false);
             return false;
@@ -3811,18 +4216,24 @@ function App() {
             let lastError: unknown;
             for (let attempt = 0; attempt < 5; attempt += 1) {
               try {
-                await sessions.connect(record, fingerprint, manager);
+                await sessions.connect(record, fingerprint, manager, forceBootstrapInitiation);
                 lastError = undefined;
+                void discoverConnectedPeerProfiles().catch((error: unknown) => {
+                  addLog('Authenticated peer profile discovery failed: ' + (error instanceof Error ? error.message : String(error)));
+                });
+                void bootstrapCoordinator?.refresh().catch((refreshError: unknown) => {
+                  addLog('Authenticated peer binding refresh failed: ' + (refreshError instanceof Error ? refreshError.message : String(refreshError)));
+                });
                 break;
               } catch (error) {
                 lastError = error;
                 const message = error instanceof Error ? error.message : String(error);
-                const protocolNotReady = /protocol selection failed|no protocol handler|protocol not supported/i.test(message);
+                const protocolNotReady = /protocol selection failed|no protocol handler|protocol not supported|unexpected eof|stream closed while reading|stream reset/i.test(message);
                 const transientDialFailure = (typeof Event !== 'undefined' && error instanceof Event)
                   || /dial|connection|timeout|timed\s*out|webrtc|relay|ice|network|aborted/i.test(message);
                 const retryLimit = protocolNotReady ? 5 : 2;
                 if ((!protocolNotReady && !transientDialFailure) || attempt >= retryLimit - 1 || !active) throw error;
-                const delayMs = protocolNotReady ? 250 : 750;
+                const delayMs = 750;
                 addLog(protocolNotReady
                   ? `Libp2p peer-session protocol is not ready at ${fingerprint}; retrying (${attempt + 1}/${retryLimit})`
                   : `Libp2p session dial to ${fingerprint} failed transiently; retrying (${attempt + 1}/${retryLimit}): ${message}`);
@@ -3865,8 +4276,19 @@ function App() {
           do {
             refreshPending = false;
             const currentSocket = signallingSocketRef.current;
-            if (!currentSocket || currentSocket.readyState !== WebSocket.OPEN) break;
-            transport?.setSignallingSocket(currentSocket);
+            const signallingAvailable = currentSocket?.readyState === WebSocket.OPEN;
+            if (signallingAvailable && currentSocket && transport) {
+              transport.setSignallingSocket(currentSocket);
+              try {
+                const published = await transport.publishCurrentBinding(currentSocket);
+                if (published) {
+                  bindingPublishedLogWritten = true;
+                  addLog('Browser libp2p transport ready and binding published for ' + (transport.localPeerId ?? 'unknown peer'));
+                }
+              } catch (error) {
+                addLog('Could not publish the browser libp2p transport binding after signalling reconnect: ' + (error instanceof Error ? error.message : String(error)));
+              }
+            }
             const knownFingerprints = dedupeContactsByFingerprint(contactsRef.current)
               .map((contact) => contact.fingerprint)
               .filter((fingerprint) => fingerprint !== identity.id && !blockedPeersRef.current.has(fingerprint));
@@ -3877,23 +4299,34 @@ function App() {
               recordsByFingerprint.delete(fingerprint);
               libp2pFallbackPeerIdsRef.current.delete(fingerprint);
             }
-            for (const [transportPeerId, binding] of bindingByTransportPeer) {
-              if (!knownSet.has(binding.fingerprint)) bindingByTransportPeer.delete(transportPeerId);
+            for (const [transportPeerId, bindings] of bindingByTransportPeer) {
+              const retainedBindings = bindings.filter(({ fingerprint }) => knownSet.has(fingerprint));
+              if (retainedBindings.length > 0) bindingByTransportPeer.set(transportPeerId, retainedBindings);
+              else bindingByTransportPeer.delete(transportPeerId);
             }
 
             let bindingsByFingerprint: Map<string, import('./crypto/transport-binding').SignedTransportBinding[]>;
-            try {
-              bindingsByFingerprint = await transport!.fetchBindingsForContacts(currentSocket, knownFingerprints);
-            } catch (error) {
-              const partial = error && typeof error === 'object'
-                ? (error as { partialResults?: unknown }).partialResults
-                : undefined;
-              if (!(partial instanceof Map)) throw error;
-              bindingsByFingerprint = partial as Map<string, import('./crypto/transport-binding').SignedTransportBinding[]>;
-              addLog(`Some libp2p transport-binding lookups failed; continuing with ${bindingsByFingerprint.size} verified contacts`);
+            if (signallingAvailable && currentSocket) {
+              try {
+                bindingsByFingerprint = await transport!.fetchBindingsForContacts(currentSocket, knownFingerprints);
+              } catch (error) {
+                const partial = error && typeof error === 'object'
+                  ? (error as { partialResults?: unknown }).partialResults
+                  : undefined;
+                if (!(partial instanceof Map)) throw error;
+                bindingsByFingerprint = partial as Map<string, import('./crypto/transport-binding').SignedTransportBinding[]>;
+                addLog('Some libp2p transport-binding lookups failed; continuing with ' + bindingsByFingerprint.size + ' verified contacts');
+              }
+            } else {
+              const cached = await Promise.all(knownFingerprints.map(async (fingerprint) => [
+                fingerprint,
+                await loadCachedTransportBindings(networkNamespace ?? transportModule.MYCELIUM_MAINNET_NAMESPACE, fingerprint)
+              ] as const));
+              bindingsByFingerprint = new Map(cached);
+              addLog('Discovery server unavailable; loaded verified cached bindings for ' + bindingsByFingerprint.size + '/' + knownFingerprints.length + ' contacts');
             }
 
-            for (let retry = 0; retry < 5 && active; retry += 1) {
+            for (let retry = 0; signallingAvailable && currentSocket && retry < 5 && active; retry += 1) {
               const missingFingerprints = knownFingerprints.filter((fingerprint) => !bindingsByFingerprint.has(fingerprint)
                 || !(bindingsByFingerprint.get(fingerprint)?.length));
               if (missingFingerprints.length === 0) break;
@@ -3920,8 +4353,10 @@ function App() {
             for (const fingerprint of knownFingerprints) {
               if (!bindingsByFingerprint.has(fingerprint)) continue;
               const records = bindingsByFingerprint.get(fingerprint) ?? [];
-              for (const [transportPeerId, binding] of bindingByTransportPeer) {
-                if (binding.fingerprint === fingerprint) bindingByTransportPeer.delete(transportPeerId);
+              for (const [transportPeerId, bindings] of bindingByTransportPeer) {
+                const retainedBindings = bindings.filter((binding) => binding.fingerprint !== fingerprint);
+                if (retainedBindings.length > 0) bindingByTransportPeer.set(transportPeerId, retainedBindings);
+                else bindingByTransportPeer.delete(transportPeerId);
               }
               const activeRecords = records.filter(hasActiveAddressLease);
               if (activeRecords.length === 0) {
@@ -3941,20 +4376,32 @@ function App() {
                 libp2pFallbackPeerIdsRef.current.delete(fingerprint);
               }
               for (const record of activeRecords) {
-                bindingByTransportPeer.set(record.binding.peer_id, { fingerprint, record });
+                const transportPeerId = record.binding.peer_id;
+                const bindings = bindingByTransportPeer.get(transportPeerId) ?? [];
+                bindingByTransportPeer.set(transportPeerId, [...bindings, { fingerprint, record }]);
               }
             }
 
-            libp2pPreferredPeerIdsRef.current = new Set(recordsByFingerprint.keys());
+            libp2pPreferredPeerIdsRef.current = new Set([
+              ...recordsByFingerprint.keys(),
+              ...bootstrapRecordsByFingerprint.keys()
+            ]);
             const publishedContactCount = recordsByFingerprint.size;
             addLog(`Resolved signed libp2p transport bindings for ${publishedContactCount}/${knownFingerprints.length} known contacts`);
+            // Do not let peer-list handling start legacy WebRTC while this first
+            // signed-binding lookup is still in flight. Otherwise one browser can
+            // reject the other's legacy attempt while it waits for libp2p.
+            libp2pBindingRefreshReadyRef.current = true;
             const pendingPeerIds = [...pendingLibp2pPeerIdsRef.current];
             pendingLibp2pPeerIdsRef.current.clear();
             for (const fingerprint of new Set([...recordsByFingerprint.keys(), ...pendingPeerIds])) {
               if (!active) break;
-              if (!recordsByFingerprint.has(fingerprint)) {
+              if (!recordsByFingerprint.has(fingerprint) && !bootstrapRecordsByFingerprint.has(fingerprint)) {
                 if (knownSet.has(fingerprint)) {
                   addLog(`No verified libp2p transport binding is available for ${fingerprint}; retaining legacy WebRTC fallback`);
+                  if (pendingPeerIds.includes(fingerprint) && currentSocket?.readyState === WebSocket.OPEN && currentSocket) {
+                    requestPeerOffer(fingerprint, peerManagersRef.current[fingerprint], currentSocket);
+                  }
                 }
                 continue;
               }
@@ -3968,25 +4415,323 @@ function App() {
 
       if (!refreshContacts) throw new Error('Libp2p contact refresh was not initialized');
       libp2pRefreshContactsRef.current = refreshContacts;
+      const bootstrapEndpoints = parseBootstrapEnvironmentList(import.meta.env.VITE_BOOTSTRAP_ENDPOINTS);
+      let bootstrapSeedMirrors = parseBootstrapEnvironmentList(import.meta.env.VITE_BOOTSTRAP_SEED_MIRRORS);
+      const releaseManifestValue = import.meta.env.VITE_BOOTSTRAP_RELEASE_KEY_MANIFEST?.trim();
+      let bootstrapReleaseKeyManifest: unknown;
+      if (releaseManifestValue) {
+        try {
+          if (releaseManifestValue.length > 16_384) throw new Error('Manifest exceeds the configuration size cap');
+          bootstrapReleaseKeyManifest = JSON.parse(releaseManifestValue);
+        } catch {
+          bootstrapSeedMirrors = [];
+          addLog('Invalid bootstrap release-key manifest JSON; signed seed-list loading is disabled');
+        }
+      }
+      let lastBootstrapSummary = '';
+      const minimumSequenceValue = import.meta.env.VITE_BOOTSTRAP_MINIMUM_SEQUENCE?.trim();
+      let minimumSeedSequence: number | undefined;
+      if (minimumSequenceValue) {
+        const parsedMinimum = Number(minimumSequenceValue);
+        if (Number.isSafeInteger(parsedMinimum) && parsedMinimum >= 0) {
+          minimumSeedSequence = parsedMinimum;
+        } else {
+          bootstrapSeedMirrors = [];
+          addLog('Invalid bootstrap minimum seed sequence; signed seed-list loading is disabled');
+        }
+      }
+      const minimumManifestSequenceValue = import.meta.env.VITE_BOOTSTRAP_MINIMUM_RELEASE_MANIFEST_SEQUENCE?.trim();
+      let minimumReleaseManifestSequence: number | undefined;
+      if (minimumManifestSequenceValue) {
+        const parsedMinimum = Number(minimumManifestSequenceValue);
+        if (Number.isSafeInteger(parsedMinimum) && parsedMinimum >= 0) {
+          minimumReleaseManifestSequence = parsedMinimum;
+        } else {
+          bootstrapSeedMirrors = [];
+          addLog('Invalid minimum release-manifest sequence; signed seed-list loading is disabled');
+        }
+      }
+      if (bootstrapSeedMirrors.length > 0 && !bootstrapReleaseKeyManifest) {
+        addLog('Bootstrap seed mirrors are configured without a root-signed release-key manifest; signed seed-list loading is disabled');
+        bootstrapSeedMirrors = [];
+      }
+
+      const bootstrapNamespace = networkNamespace ?? transportModule.MYCELIUM_MAINNET_NAMESPACE;
+      peerIntroductionsGuard = new PeerIntroductionsGuard();
+      const updateLibp2pPreferredPeerIds = () => {
+        libp2pPreferredPeerIdsRef.current = new Set([
+          ...recordsByFingerprint.keys(),
+          ...bootstrapRecordsByFingerprint.keys()
+        ]);
+      };
+      const pruneExpiredBootstrapBindings = () => {
+        pruneIntroducedRecords();
+        for (const [fingerprint, record] of bootstrapRecordsByFingerprint) {
+          if (hasActiveAddressLease(record)) continue;
+          bootstrapRecordsByFingerprint.delete(fingerprint);
+          for (const [transportPeerId, bindings] of bootstrapBindingByTransportPeer) {
+            const retainedBindings = bindings.filter((binding) => binding.fingerprint !== fingerprint);
+            if (retainedBindings.length > 0) bootstrapBindingByTransportPeer.set(transportPeerId, retainedBindings);
+            else bootstrapBindingByTransportPeer.delete(transportPeerId);
+          }
+        }
+        updateLibp2pPreferredPeerIds();
+      };
+      const pruneIntroducedRecords = () => {
+        for (const [scope, entry] of introducedRecords) {
+          if (hasActiveAddressLease(entry)) continue;
+          introducedRecords.delete(scope);
+        }
+      };
+      bootstrapCoordinator = new BootstrapCoordinator({
+        namespace: bootstrapNamespace,
+        loadCandidates: async () => {
+          shareableBootstrapRecords = [];
+          const result = await fetchBootstrapSources({
+            namespace: bootstrapNamespace,
+            endpoints: bootstrapEndpoints,
+            seedMirrors: bootstrapSeedMirrors,
+            releaseKeyManifest: bootstrapReleaseKeyManifest,
+            rootPublicKeyBase64Spki: PINNED_BOOTSTRAP_ROOT_PUBLIC_KEY_BASE64_SPKI,
+            minimumReleaseManifestSequence,
+            minimumSeedSequence
+          });
+          shareableBootstrapRecords = selectShareableBootstrapIntroductions(result, Date.now());
+          for (const record of [...result.fetched, ...result.seed]) {
+            initialContactFingerprints.add(record.binding.mycelium_fingerprint);
+          }
+          pruneIntroducedRecords();
+          const allCandidates = [
+            ...result.fetched,
+            ...result.seed,
+            ...result.cached,
+            ...introducedRecords.values()
+          ];
+          const uniqueSubjects = new Set(
+            allCandidates.map(({ binding }) => binding.mycelium_fingerprint)
+          ).size;
+          const summary = [
+            bootstrapEndpoints.length,
+            result.fetched.length,
+            result.seed.length,
+            result.cached.length,
+            introducedRecords.size,
+            uniqueSubjects,
+            result.sourceFailures.length + result.seedFailures.length
+          ].join(':');
+          if (summary !== lastBootstrapSummary) {
+            lastBootstrapSummary = summary;
+            addLog(
+              `Bootstrap summary: endpoints=${bootstrapEndpoints.length}, fetched=${result.fetched.length}, `
+              + `releaseSeeds=${result.seed.length}, cached=${result.cached.length}, `
+              + `introduced=${introducedRecords.size}, `
+              + `uniqueSubjects=${uniqueSubjects}, `
+              + `failures=${result.sourceFailures.length + result.seedFailures.length}`
+            );
+          }
+          return [
+            ...result.fetched,
+            ...result.seed,
+            ...result.cached,
+            ...introducedRecords.values()
+          ];
+        },
+        getConnectedPeers: () => objectTransportRef.current?.connectedPeers() ?? [],
+        getSelfFingerprint: () => identityRef.current?.id,
+        isBlocked: (fingerprint) => blockedPeersRef.current.has(fingerprint),
+        onCandidates: (candidates) => {
+          bootstrapCandidateIdsRef.current = candidates.map(({ binding }) => binding.mycelium_fingerprint);
+          bootstrapBindingByTransportPeer.clear();
+          bootstrapRecordsByFingerprint.clear();
+          for (const record of candidates) {
+            const fingerprint = record.binding.mycelium_fingerprint;
+            if (fingerprint === identity.id
+              || blockedPeersRef.current.has(fingerprint)
+              || !hasActiveAddressLease(record)) continue;
+            bootstrapRecordsByFingerprint.set(fingerprint, record);
+            const transportPeerId = record.binding.peer_id;
+            const bindings = bootstrapBindingByTransportPeer.get(transportPeerId) ?? [];
+            bootstrapBindingByTransportPeer.set(transportPeerId, [...bindings, { fingerprint, record }]);
+          }
+          updateLibp2pPreferredPeerIds();
+        },
+        attempt: (candidate) => connectPeer(candidate.binding.mycelium_fingerprint, true),
+        onAttemptError: (fingerprint, error) => {
+          addLog(`Bootstrap connection attempt failed for ${fingerprint}: ${error instanceof Error ? error.message : String(error)}`);
+        }
+      });
+      bootstrapCoordinatorRef.current = bootstrapCoordinator;
+      requestPeerIntroductionsRef.current = (peerId, manager) => {
+        if (!peerIntroductionsEnabled
+          || !active
+          || !isInitialContactIntroductionPeer(peerId, initialContactFingerprints)
+          || peerManagersRef.current[peerId] !== manager
+          || !externalPeerManagersRef.current.has(manager)
+          || !authenticatedPeerManagersRef.current.has(manager)
+          || !manager.isDataChannelOpen()
+          || requestedPeerIntroductionManagers.has(manager)) return;
+        const authenticatedKey = authenticatedPeerPublicKeysRef.current.get(manager);
+        const expectedRemoteKey = manager.getExpectedRemotePublicKey();
+        if (!authenticatedKey || !expectedRemoteKey
+          || !publicKeysMatchByteForByte(authenticatedKey, expectedRemoteKey)) return;
+        if (!peerIntroductionsGuard?.tryRecordOutgoingRequest(peerId)) return;
+        requestedPeerIntroductionManagers.add(manager);
+        const payload = createPeerIntroductionsRequestPayload();
+        const expiresAt = Date.parse(payload.expires_at);
+        const timer = window.setTimeout(() => {
+          pendingPeerIntroductionRequests.delete(manager);
+        }, PEER_INTRODUCTIONS_MESSAGE_TTL_MS);
+        pendingPeerIntroductionRequests.set(manager, { requestId: payload.request_id, expiresAt, timer });
+        void manager.sendPeerIntroductionsPacket('PEER_INTRODUCTIONS_REQUEST', { ...payload })
+          .catch((error: unknown) => {
+            pendingPeerIntroductionRequests.delete(manager);
+            window.clearTimeout(timer);
+            addLog(`Peer-introduction request to ${peerId} failed: ${error instanceof Error ? error.message : String(error)}`);
+          });
+      };
+      peerIntroductionsPacketHandlerRef.current = (peerId, manager, packet) => {
+        void (async () => {
+          const currentAuthenticatedManager = () => peerIntroductionsEnabled
+            && active
+            && peerManagersRef.current[peerId] === manager
+            && externalPeerManagersRef.current.has(manager)
+            && authenticatedPeerManagersRef.current.has(manager)
+            && manager.isDataChannelOpen();
+          if (!currentAuthenticatedManager()) return;
+          const authenticatedPublicKey = authenticatedPeerPublicKeysRef.current.get(manager);
+          const expectedRemotePublicKey = manager.getExpectedRemotePublicKey();
+          if (!authenticatedPublicKey || !expectedRemotePublicKey
+            || !publicKeysMatchByteForByte(authenticatedPublicKey, expectedRemotePublicKey)) return;
+          const auth: PeerIntroductionsAuth = {
+            peerFingerprint: peerId,
+            localFingerprint: identityRef.current?.id ?? identity.id,
+            authenticatedPublicKey,
+            expectedRemotePublicKey
+          };
+          if (packet.type === 'PEER_INTRODUCTIONS_REQUEST') {
+            const request = await peerIntroductionsGuard?.acceptRequest(packet, auth);
+            if (!request || !currentAuthenticatedManager()) return;
+            const now = Date.now();
+            const responseExpiry = Math.min(
+              Date.parse(request.expires_at),
+              now + PEER_INTRODUCTIONS_MESSAGE_TTL_MS
+            );
+            if (responseExpiry <= now) return;
+            const records = selectShareablePeerIntroductions(shareableBootstrapRecords, now);
+            await manager.sendPeerIntroductionsPacket('PEER_INTRODUCTIONS_RESPONSE', {
+              schema_version: PEER_INTRODUCTIONS_SCHEMA_VERSION,
+              request_id: request.request_id,
+              expires_at: new Date(responseExpiry).toISOString(),
+              records
+            });
+            return;
+          }
+          const pending = pendingPeerIntroductionRequests.get(manager);
+          if (!pending) return;
+          if (pending.expiresAt <= Date.now()) {
+            pendingPeerIntroductionRequests.delete(manager);
+            window.clearTimeout(pending.timer);
+            return;
+          }
+          pruneIntroducedRecords();
+          const incomingRecords = packet.payload?.records;
+          if (!Array.isArray(incomingRecords)
+            || introducedRecords.size + incomingRecords.length > 128) {
+            throw new Error('Introduced-record storage limit reached');
+          }
+          const records = await peerIntroductionsGuard?.acceptResponse(
+            packet,
+            auth,
+            pending.requestId,
+            bootstrapNamespace,
+            currentAuthenticatedManager
+          );
+          pendingPeerIntroductionRequests.delete(manager);
+          window.clearTimeout(pending.timer);
+          if (!records || !currentAuthenticatedManager()) return;
+          for (const record of records) {
+            const scope = `${record.binding.mycelium_fingerprint}\0${record.binding.peer_id}`;
+            const existing = introducedRecords.get(scope);
+            if (!existing || record.binding.revision >= existing.binding.revision) {
+              introducedRecords.set(scope, record);
+            }
+          }
+          pruneIntroducedRecords();
+          void bootstrapCoordinator?.refresh().catch((error: unknown) => {
+            addLog(`Introduced bootstrap candidate refresh failed: ${error instanceof Error ? error.message : String(error)}`);
+          });
+        })().catch((error: unknown) => {
+          addLog(`Rejected peer-introduction packet from ${peerId}: ${error instanceof Error ? error.message : String(error)}`);
+        });
+      };
+      const queuedIntroductionPackets = queuedPeerIntroductionPacketsRef.current.splice(0);
+      for (const queued of queuedIntroductionPackets) {
+        peerIntroductionsPacketHandlerRef.current?.(queued.peerId, queued.manager, queued.packet);
+      }
+      for (const [peerId, manager] of Object.entries(peerManagersRef.current)) {
+        requestPeerIntroductionsRef.current?.(peerId, manager);
+      }
+      libp2pRefreshBootstrapRef.current = (fingerprint) => {
+        if (!active || !bootstrapRecordsByFingerprint.has(fingerprint) || !bootstrapCoordinator) return false;
+        void bootstrapCoordinator.refresh().catch((error: unknown) => {
+          addLog(`Bootstrap candidate refresh failed for ${fingerprint}: ${error instanceof Error ? error.message : String(error)}`);
+        });
+        return true;
+      };
+
+      const scheduleBootstrapRefresh = () => {
+        if (!active) return;
+        const jitteredDelay = 10 * 60 * 1000 + Math.floor(Math.random() * 5 * 60 * 1000);
+        const nextExpiry = Math.min(...[...bootstrapRecordsByFingerprint.values()].map((record) => {
+          const leaseExpiry = Math.max(0, ...record.binding.address_leases.map((lease) => Date.parse(lease.expires_at) || 0));
+          return Math.min(Date.parse(record.binding.expires_at) || 0, leaseExpiry);
+        }));
+        const expiryDelay = Number.isFinite(nextExpiry) ? Math.max(0, nextExpiry - Date.now()) : Infinity;
+        const delay = Math.min(jitteredDelay, expiryDelay);
+        bootstrapRefreshTimer = window.setTimeout(() => {
+          pruneExpiredBootstrapBindings();
+          void bootstrapCoordinator?.refresh()
+            .catch((error: unknown) => {
+              addLog(`Bootstrap refresh failed: ${error instanceof Error ? error.message : String(error)}`);
+            })
+            .finally(scheduleBootstrapRefresh);
+        }, delay);
+      };
+
       bindingRefreshInterval = window.setInterval(() => {
         void refreshContacts?.().catch((error: unknown) => {
           addLog(`Periodic libp2p binding refresh failed: ${error instanceof Error ? error.message : String(error)}`);
         });
       }, 15 * 60 * 1000);
       await refreshContacts();
+      void bootstrapCoordinator.refresh().catch((error: unknown) => {
+        addLog(`Bootstrap source refresh failed: ${error instanceof Error ? error.message : String(error)}`);
+      }).finally(scheduleBootstrapRefresh);
     };
 
-    const ensureRuntime = (socket: WebSocket) => {
-      if (!active || socket.readyState !== WebSocket.OPEN) return;
+    const ensureRuntime = (socket?: WebSocket) => {
+      if (!active) return;
       if (transport && sessions && refreshContacts) {
-        void refreshContacts().catch((error: unknown) => {
-          addLog('Libp2p binding refresh after signalling reconnect failed: ' + (error instanceof Error ? error.message : String(error)));
-        });
+        if (socket?.readyState === WebSocket.OPEN) {
+          libp2pBindingRefreshReadyRef.current = false;
+          void refreshContacts().catch((error: unknown) => {
+            addLog('Libp2p binding refresh after signalling reconnect failed: ' + (error instanceof Error ? error.message : String(error)));
+          });
+        }
         return;
       }
       if (startPromise) return;
+      libp2pBindingRefreshReadyRef.current = false;
       startPromise = start(socket).catch((error: unknown) => {
         startPromise = null;
+        libp2pBindingRefreshReadyRef.current = true;
+        libp2pPreferredPeerIdsRef.current.clear();
+        const pendingPeerIds = [...pendingLibp2pPeerIdsRef.current];
+        pendingLibp2pPeerIdsRef.current.clear();
+        const currentSocket = signallingSocketRef.current;
+        if (active && currentSocket?.readyState === WebSocket.OPEN) {
+          for (const peerId of pendingPeerIds) requestPeerOffer(peerId, peerManagersRef.current[peerId], currentSocket);
+        }
         if (active) addLog('Browser libp2p application transport startup failed; WebRTC remains available: ' + (error instanceof Error ? error.message : String(error)));
         void stop().catch((stopError: unknown) => {
           addLog('Browser libp2p transport cleanup failed: ' + (stopError instanceof Error ? stopError.message : String(stopError)));
@@ -3996,16 +4741,32 @@ function App() {
 
     libp2pRuntimeEnsureRef.current = ensureRuntime;
     const initialSocket = signallingSocketRef.current;
-    if (initialSocket?.readyState === WebSocket.OPEN) ensureRuntime(initialSocket);
+    ensureRuntime(initialSocket?.readyState === WebSocket.OPEN ? initialSocket : undefined);
 
     return () => {
       active = false;
       if (bindingRefreshInterval !== null) window.clearInterval(bindingRefreshInterval);
+      if (bootstrapRefreshTimer !== null) window.clearTimeout(bootstrapRefreshTimer);
+      bootstrapCoordinator?.stop();
+      if (bootstrapCoordinatorRef.current === bootstrapCoordinator) bootstrapCoordinatorRef.current = null;
+      bootstrapCandidateIdsRef.current = [];
+      pendingPeerIntroductionRequests.forEach(({ timer }) => window.clearTimeout(timer));
+      pendingPeerIntroductionRequests.clear();
+      queuedPeerIntroductionPacketsRef.current = [];
+      introducedRecords.clear();
+      if (requestPeerIntroductionsRef.current) requestPeerIntroductionsRef.current = null;
+      if (peerIntroductionsPacketHandlerRef.current) peerIntroductionsPacketHandlerRef.current = null;
+      bootstrapBindingByTransportPeer.clear();
+      bootstrapRecordsByFingerprint.clear();
+      bindingByTransportPeer.clear();
+      recordsByFingerprint.clear();
       libp2pPreferredPeerIdsRef.current.clear();
+      libp2pBindingRefreshReadyRef.current = false;
       libp2pFallbackPeerIdsRef.current.clear();
       pendingLibp2pPeerIdsRef.current.clear();
       libp2pPeerConnectRef.current = null;
       libp2pRefreshContactsRef.current = null;
+      libp2pRefreshBootstrapRef.current = null;
       libp2pRuntimeEnsureRef.current = null;
       void stop().catch((error: unknown) => {
         addLog(`Browser libp2p transport shutdown failed: ${error instanceof Error ? error.message : String(error)}`);
@@ -4075,16 +4836,30 @@ function App() {
   }, [identity?.id]);
 
   useEffect(() => {
-    if (!identity?.id || signallingStatus !== 'connected') return;
+    if (!identity?.id) return;
+    const p2pOnly = import.meta.env.VITE_LIBP2P_RUNTIME_ENABLED === 'true';
+    if (!p2pOnly && signallingStatus !== 'connected') return;
     void handleFetchDiscovery();
+    if (signallingStatus !== 'connected') return;
     const store = objectStoreRef.current;
     if (!store) return;
     void getLatestIdentityObject(store, identity.publicKey)
       .then(async (profile) => {
-        if (profile) await publishIdentityProfileToDiscovery(profile);
+        const publishedProfile = profile ?? await publishLocalIdentityProfile(identity, myProfileRef.current, false);
+        await publishIdentityProfileToDiscovery(publishedProfile);
       })
       .catch((error: unknown) => addLog(`Failed to load signed identity profile for discovery publication: ${error instanceof Error ? error.message : String(error)}`));
   }, [identity?.id, signallingStatus]);
+
+  useEffect(() => {
+    if (!identity?.id
+      || page !== 'discover'
+      || import.meta.env.VITE_LIBP2P_RUNTIME_ENABLED !== 'true') return;
+    const interval = window.setInterval(() => {
+      void handleFetchDiscovery();
+    }, 90_000);
+    return () => window.clearInterval(interval);
+  }, [identity?.id, page]);
 
   useEffect(() => {
     const activePage = conversationPostId ? null : page;
@@ -5067,15 +5842,57 @@ function App() {
   async function handleFetchDiscovery() {
     const requestId = ++discoveryOnboardingRequestRef.current;
     const socket = signallingSocketRef.current;
-    if (!socket || socket.readyState !== WebSocket.OPEN) {
+    const p2pOnly = import.meta.env.VITE_LIBP2P_RUNTIME_ENABLED === 'true';
+    if (!p2pOnly && (!socket || socket.readyState !== WebSocket.OPEN)) {
       setDiscoveryOnboardingStatus('unavailable');
-      addLog('Discovery fetch skipped: not connected to signalling server');
+      addLog('Discovery fetch skipped: neither P2P discovery nor signalling is available');
       return;
     }
     setDiscoveryOnboardingStatus('loading');
     addLog('Refreshing discovery posts');
     try {
-      const items = await fetchDiscovery(socket, 20);
+      let items: DistributedObject[];
+      if (p2pOnly) {
+        const store = objectStoreRef.current;
+        const objectTransport = objectTransportRef.current;
+        if (!store) throw new Error('Local object storage is unavailable');
+        const [cachedPosts, cachedRecommendations] = await Promise.all([
+          store.query({ object_type: 'mycelium.post' }),
+          store.query({ object_type: 'mycelium.recommendation' })
+        ]);
+        const peers = objectTransport?.connectedPeers() ?? [];
+        let peerObjects: DistributedObject[] = [];
+        if (objectTransport && peers.length > 0 && identityRef.current) {
+          const findTransport = wrapFindTransport({
+            objectTransport,
+            signPacket: (packet) => signString(identityRef.current!.privateKey, canonicalize(packet))
+          });
+          const createdAfter = new Date(Date.now() - 30 * 24 * 60 * 60 * 1000).toISOString();
+          const [postsResult, recommendationsResult] = await Promise.all([
+            collectFindResults({
+              transport: findTransport,
+              sender: identityRef.current.id,
+              criteria: { object_type: 'mycelium.post', created_after: createdAfter, limit: 200, order: 'created_at_desc' },
+              fanout: 4,
+              timeoutMs: 7000,
+              graceMs: 1000
+            }),
+            collectFindResults({
+              transport: findTransport,
+              sender: identityRef.current.id,
+              criteria: { object_type: 'mycelium.recommendation', created_after: createdAfter, limit: 200, order: 'created_at_desc' },
+              fanout: 4,
+              timeoutMs: 7000,
+              graceMs: 1000
+            })
+          ]);
+          peerObjects = [...postsResult.objects, ...recommendationsResult.objects];
+          addLog('P2P Discover queried ' + peers.length + ' connected peers; received ' + peerObjects.length + ' objects');
+        }
+        items = [...cachedPosts, ...cachedRecommendations, ...peerObjects];
+      } else {
+        items = await fetchDiscovery(socket!, 20);
+      }
       const validated = await validateDiscoveryObjects(items);
       const createView = async (object: PostObject): Promise<LocalPostView> => {
         const knownContact = contactsRef.current.find((contact) =>
@@ -5090,6 +5907,9 @@ function App() {
         Promise.all(validated.posts.map(createView)),
         Promise.all(validated.replies.map(createView))
       ]);
+      const displayedPosts = p2pOnly
+        ? selectP2PDiscoverySample([...verifiedPosts, ...verifiedReplies], validated.recommendations, 20)
+        : verifiedPosts;
       const recommendationChanges = recommendationIndexRef.current.addAll(validated.recommendations);
       if (recommendationChanges > 0) setRecommendationRevision((revision) => revision + 1);
       const discoveryStore = objectStoreRef.current;
@@ -5123,12 +5943,12 @@ function App() {
       void replyUnread.discover([...verifiedPosts, ...verifiedReplies].map((post) => post.object));
       setDiscoveryReplyPosts((previous) => filterDeletedPostViews(mergeLocalPostViews(previous, verifiedReplies), deletedPostIdsRef.current));
       setDiscoveryPosts((prev) => {
-        const merged = mergeLocalPostViews(prev, verifiedPosts);
+        const merged = mergeLocalPostViews(prev, displayedPosts);
         return filterDeletedPostViews(merged, deletedPostIdsRef.current)
           .sort((a, b) => new Date(b.object.created_at).getTime() - new Date(a.object.created_at).getTime());
       });
       if (requestId === discoveryOnboardingRequestRef.current) {
-        setDiscoveryOnboardingPosts(filterDeletedPostViews(verifiedPosts, deletedPostIdsRef.current).slice(0, 20));
+        setDiscoveryOnboardingPosts(filterDeletedPostViews(displayedPosts, deletedPostIdsRef.current).slice(0, 20));
         setDiscoveryOnboardingStatus('ready');
       }
       addLog(`Discovery result: received=${items.length} posts=${verifiedPosts.length} replies=${verifiedReplies.length} recommendations=${validated.recommendations.length} unsupported=${validated.unsupportedCount} invalid=${validated.invalidCount}`);
@@ -5302,8 +6122,14 @@ function App() {
         contacts: contactsRef.current.map((contact) => ({
           peerId: contact.fingerprint,
           followed: contact.followed,
-          follower: contact.follower === true
+          follower: contact.follower === true,
+          dmEncryptionKeyAvailable: Boolean(contact.encryptionPublicKey)
         })),
+        discoveryPostIds: discoveryPostIdsRef.current,
+        localBootstrapBindingAvailable: Boolean(browserLibp2pTransportRef.current?.getLocalBinding()),
+        bootstrapCoordinatorReady: Boolean(bootstrapCoordinatorRef.current),
+        bootstrapCandidateIds: bootstrapCandidateIdsRef.current,
+        localTransportPeerId: browserLibp2pTransportRef.current?.localPeerId ?? null,
         logs: logsRef.current.map((entry) => entry.text)
       }),
       connectPeer: async (peerId) => {
@@ -5312,10 +6138,66 @@ function App() {
         requestPeerOffer(peerId, peerManagersRef.current[peerId], socket, true);
       },
       disconnectPeer: (peerId) => closeAndRemoveAuthenticatedPeerManager(peerId),
+      getLocalBootstrapBinding: () => browserLibp2pTransportRef.current?.getLocalBinding() ?? null,
+      importBootstrapBinding: async (record) => {
+        const { importManualBootstrapBinding } = await import('./services/manual-bootstrap-bindings');
+        const imported = await importManualBootstrapBinding(JSON.stringify(record), {
+          namespace: import.meta.env.VITE_LIBP2P_NETWORK_NAMESPACE?.trim() || 'mycelium:mainnet',
+          configuredRelayMultiaddr: import.meta.env.VITE_LIBP2P_RELAY_MULTIADDR
+        });
+        for (let attempt = 0; attempt < 50 && !bootstrapCoordinatorRef.current; attempt += 1) {
+          await new Promise((resolve) => window.setTimeout(resolve, 100));
+        }
+        if (!bootstrapCoordinatorRef.current) throw new Error('Bootstrap coordinator did not start');
+        await bootstrapCoordinatorRef.current.refresh();
+        return imported.binding.mycelium_fingerprint;
+      },
+      refreshBootstrap: async () => {
+        for (let attempt = 0; attempt < 50 && !bootstrapCoordinatorRef.current; attempt += 1) {
+          await new Promise((resolve) => window.setTimeout(resolve, 100));
+        }
+        if (!bootstrapCoordinatorRef.current) throw new Error('Bootstrap coordinator did not start');
+        await bootstrapCoordinatorRef.current.refresh();
+      },
+      fetchP2PDiscovery: async () => {
+        if (import.meta.env.VITE_LIBP2P_RUNTIME_ENABLED !== 'true') {
+          throw new Error('P2P discovery is not enabled in this test app');
+        }
+        await handleFetchDiscovery();
+      },
       sendAuthenticatedProfile: async (peerId) => {
         const manager = peerManagersRef.current[peerId];
         if (!manager?.isDataChannelOpen()) throw new Error(`Peer ${peerId} is not connected`);
         await sendPeerMetadata(manager, peerId);
+      },
+      sendDirectMessage: async (peerId, plaintext) => {
+        const contact = contactsRef.current.find((candidate) => candidate.fingerprint === peerId);
+        const service = dmServiceRef.current;
+        if (!contact || !service) throw new Error('Direct-message contact or service is unavailable');
+        return service.sendMessage(contact.publicKey, plaintext);
+      },
+      readConversation: async (peerId) => {
+        const localIdentity = identityRef.current;
+        const store = objectStoreRef.current;
+        const contact = contactsRef.current.find((candidate) => candidate.fingerprint === peerId);
+        if (!localIdentity || !store || !contact) throw new Error('Conversation identity, storage, or contact is unavailable');
+        const outbox = outboxStoreRef.current;
+        return loadConversation({
+          store,
+          identity: {
+            id: localIdentity.id ?? localIdentity.key,
+            publicKey: localIdentity.publicKey,
+            privateKey: localIdentity.privateKey,
+            encryptionPublicKey: localIdentity.encryptionPublicKey,
+            encryptionPrivateKey: localIdentity.encryptionPrivateKey
+          },
+          counterparty: contact.publicKey,
+          resolveSenderEncryptionKey: (publicKey) => {
+            const sender = contactsRef.current.find((candidate) => candidate.publicKey === publicKey);
+            return sender ? getContactEncryptionKey(sender) : null;
+          },
+          getOutboxEntry: (objectId) => outbox?.get(objectId) ?? Promise.resolve(null)
+        });
       },
       discoverConnectedPeerProfiles: async () => {
         const discoveredPeerIds = await discoverConnectedPeerProfiles();
@@ -6733,6 +7615,32 @@ function App() {
             onExportIdentity={handleExportIdentity}
             onExportLocalObservations={handleExportLocalObservations}
             onImportIdentity={handleImportIdentity}
+            onImportManualBinding={async (json) => {
+              const { importManualBootstrapBinding } = await import('./services/manual-bootstrap-bindings');
+              await importManualBootstrapBinding(json, {
+                namespace: import.meta.env.VITE_LIBP2P_NETWORK_NAMESPACE?.trim() || 'mycelium:mainnet',
+                configuredRelayMultiaddr: import.meta.env.VITE_LIBP2P_RELAY_MULTIADDR
+              });
+              const coordinator = bootstrapCoordinatorRef.current;
+              if (coordinator) {
+                try {
+                  await coordinator.refresh();
+                  return 'Signed binding imported and the bootstrap coordinator was refreshed.';
+                } catch (error) {
+                  return `Signed binding saved locally, but coordinator refresh failed: ${error instanceof Error ? error.message : String(error)}`;
+                }
+              }
+              return 'Signed binding saved locally; it will be used when the opt-in libp2p runtime is enabled.';
+            }}
+            onExportManualBinding={async () => {
+              const record = browserLibp2pTransportRef.current?.getLocalBinding();
+              if (!record) throw new Error('No active published signed transport binding is available to export.');
+              const json = JSON.stringify(record, null, 2);
+              if (new TextEncoder().encode(json).byteLength > MAX_MANUAL_BINDING_BYTES) {
+                throw new Error('The signed transport binding exceeds the 16 KiB export limit.');
+              }
+              return json;
+            }}
             onCreateIdentity={handleCreateIdentity}
             onClearIdentity={handleClearIdentity}
             onAddPeerAddress={handleAddPeerByAddress}

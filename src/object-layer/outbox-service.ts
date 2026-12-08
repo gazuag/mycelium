@@ -46,6 +46,7 @@ export function createOutboxService({
   enqueue(object: DistributedObject): Promise<void>;
   flush(): Promise<OutboxFlushResult>;
   getEntry(objectId: string): Promise<OutboxEntry | null>;
+  acknowledge(objectId: string, peerId: string, acknowledgedAt?: Date): Promise<boolean>;
   getAttemptedTo(objectId: string): readonly string[];
 } {
   const maxPerFlush = config.maxPerFlush ?? DEFAULT_MAX_PER_FLUSH;
@@ -168,6 +169,12 @@ export function createOutboxService({
 
   const getEntry = (objectId: string): Promise<OutboxEntry | null> => outbox.get(objectId);
 
+  const acknowledge = async (objectId: string, peerId: string, acknowledgedAt = now()): Promise<boolean> => {
+    const entry = await outbox.get(objectId);
+    if (!entry || entry.delivery_acknowledged_at) return false;
+    return outbox.acknowledge(objectId, peerId, acknowledgedAt.toISOString());
+  };
+
   const getAttemptedTo = (objectId: string): readonly string[] => (
     lastAttemptedTo.get(objectId) ?? []
   );
@@ -198,7 +205,7 @@ export function createOutboxService({
 
   const lastAttemptedTo = new Map<string, readonly string[]>();
 
-  return { enqueue, flush, getEntry, getAttemptedTo };
+  return { enqueue, flush, getEntry, acknowledge, getAttemptedTo };
 }
 
 function isComplete(entry: OutboxEntry, now: Date): boolean {

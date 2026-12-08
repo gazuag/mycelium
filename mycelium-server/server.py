@@ -937,9 +937,20 @@ async def handle_client(websocket: WebSocketServerProtocol) -> None:
                 if not registered_id or not PEER_ID_PATTERN.fullmatch(registered_id):
                     logging.warning('Invalid register payload')
                     continue
+                existing_client = clients.get(registered_id)
+                if (
+                    existing_client is not None
+                    and existing_client is not websocket
+                    and websocket_is_open(existing_client)
+                ):
+                    logging.info('Rejected duplicate registration for %s', registered_id)
+                    await websocket.send(json.dumps({
+                        'type': 'register-result',
+                        'ok': False,
+                        'error': 'peer-id-already-registered',
+                    }, separators=(',', ':')))
+                    break
                 client_id = registered_id
-                if client_id in clients and clients[client_id] is not websocket:
-                    logging.info('Overwriting existing registration for %s', client_id)
                 clients[client_id] = websocket
                 logging.info('Registered client %s (%d clients currently)', client_id, len(clients))
                 await broadcast_peer_list()

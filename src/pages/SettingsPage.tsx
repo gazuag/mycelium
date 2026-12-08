@@ -11,6 +11,7 @@ import { DEFAULT_EXTERNAL_IMAGE_LIMIT_MB, MAX_EXTERNAL_IMAGE_LIMIT_MB } from '..
 import { webPushManager, type WebPushStatus } from '../services/web-push';
 import type { WebPushNotificationCategory, WebPushNotificationPreferences } from '../services/web-push-notifications';
 import type { ServerUseMode } from '../p2p/server-use-mode';
+import { MAX_MANUAL_BINDING_BYTES } from '../services/manual-bootstrap-binding-constants';
 
 interface SettingsPageProps {
   identityId: string;
@@ -43,6 +44,8 @@ interface SettingsPageProps {
   onExportIdentity: (passphrase: string) => Promise<void>;
   onExportLocalObservations: () => Promise<void>;
   onImportIdentity: (file: File, passphrase: string) => Promise<void>;
+  onImportManualBinding: (json: string) => Promise<string>;
+  onExportManualBinding: () => Promise<string>;
   onCreateIdentity: () => void;
   onClearIdentity: () => void;
 }
@@ -84,6 +87,8 @@ export function SettingsPage({
   onExportIdentity,
   onExportLocalObservations,
   onImportIdentity,
+  onImportManualBinding,
+  onExportManualBinding,
   onCreateIdentity,
   onClearIdentity
 }: SettingsPageProps) {
@@ -96,6 +101,13 @@ export function SettingsPage({
   const [observationExportError, setObservationExportError] = useState('');
   const [observationExportStatus, setObservationExportStatus] = useState('');
   const identityImportInput = useRef<HTMLInputElement>(null);
+  const manualBindingImportInput = useRef<HTMLInputElement>(null);
+  const [manualBindingDraft, setManualBindingDraft] = useState('');
+  const [manualBindingError, setManualBindingError] = useState('');
+  const [manualBindingStatus, setManualBindingStatus] = useState('');
+  const [manualBindingBusy, setManualBindingBusy] = useState(false);
+  const [exportedBindingJson, setExportedBindingJson] = useState('');
+  const [exportedBindingQr, setExportedBindingQr] = useState('');
   const [recommendationFrequencyDraft, setRecommendationFrequencyDraft] = useState(String(recommendationFrequency));
   const [discoveryFrequencyDraft, setDiscoveryFrequencyDraft] = useState(String(discoveryFrequency));
   const [frequencyError, setFrequencyError] = useState('');
@@ -240,6 +252,75 @@ export function SettingsPage({
     } finally {
       await onWebPushChanged();
       setWebPushBusy(false);
+    }
+  };
+
+  const importManualBinding = async (json: string) => {
+    setManualBindingError('');
+    setManualBindingStatus('');
+    if (new TextEncoder().encode(json).byteLength > MAX_MANUAL_BINDING_BYTES) {
+      setManualBindingError('Signed binding JSON must be no larger than 16 KiB.');
+      return;
+    }
+    setManualBindingBusy(true);
+    try {
+      setManualBindingStatus(await onImportManualBinding(json));
+    } catch (error) {
+      setManualBindingError(error instanceof Error ? error.message : String(error));
+    } finally {
+      setManualBindingBusy(false);
+    }
+  };
+
+  const exportManualBinding = async () => {
+    setManualBindingError('');
+    setManualBindingStatus('');
+    setExportedBindingJson('');
+    setExportedBindingQr('');
+    try {
+      const json = await onExportManualBinding();
+      if (new TextEncoder().encode(json).byteLength > MAX_MANUAL_BINDING_BYTES) {
+        throw new Error('The signed binding exceeds the 16 KiB export limit.');
+      }
+      const { default: QRCode } = await import('qrcode');
+      const qr = await QRCode.toDataURL(json, {
+        errorCorrectionLevel: 'M',
+        margin: 1,
+        width: 240
+      });
+      const url = URL.createObjectURL(new Blob([json], { type: 'application/json' }));
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = 'mycelium-signed-transport-binding.json';
+      link.click();
+      window.setTimeout(() => URL.revokeObjectURL(url), 0);
+      setExportedBindingJson(json);
+      setExportedBindingQr(qr);
+      setManualBindingStatus('Signed binding downloaded.');
+    } catch (error) {
+      setManualBindingError(error instanceof Error ? error.message : String(error));
+    }
+  };
+
+  const copyExportedBinding = async () => {
+    try {
+      try {
+        await navigator.clipboard.writeText(exportedBindingJson);
+      } catch {
+        const textarea = document.createElement('textarea');
+        textarea.value = exportedBindingJson;
+        textarea.setAttribute('readonly', 'true');
+        textarea.style.position = 'fixed';
+        textarea.style.opacity = '0';
+        document.body.appendChild(textarea);
+        textarea.select();
+        const copied = document.execCommand('copy');
+        textarea.remove();
+        if (!copied) throw new Error('Clipboard copy was rejected.');
+      }
+      setManualBindingStatus('Signed binding JSON copied.');
+    } catch {
+      setManualBindingError('Could not copy signed binding JSON. Select and copy it manually.');
     }
   };
 
@@ -644,6 +725,80 @@ export function SettingsPage({
               {frequencySaveStatus ? <span className="note" role="status">{frequencySaveStatus}</span> : null}
             </div>
           </div>
+        </section>
+
+        <section>
+          <h3>Bootstrap bindings</h3>
+          <p className="note">
+            Export shares this browser's public signed transport address only. Imported bindings are stored as local candidates, not contacts, and are not automatically re-shared. Connecting through them requires the opt-in libp2p runtime. Private/LAN import and browser LAN discovery are not supported pending a policy decision.
+          </p>
+          <label>
+            Paste a signed transport binding JSON
+            <textarea
+              value={manualBindingDraft}
+              onChange={(event) => setManualBindingDraft(event.target.value)}
+              aria-label="Signed transport binding JSON to import"
+              rows={5}
+            />
+          </label>
+          <div className="row">
+            <input
+              ref={manualBindingImportInput}
+              type="file"
+              accept="application/json,.json"
+              hidden
+              aria-label="Import signed binding JSON file"
+              onChange={async (event) => {
+                const file = event.target.files?.[0];
+                event.target.value = '';
+                if (!file) return;
+                setManualBindingError('');
+                setManualBindingStatus('');
+                if (file.size > MAX_MANUAL_BINDING_BYTES) {
+                  setManualBindingError('Signed binding files must be no larger than 16 KiB.');
+                  return;
+                }
+                try {
+                  await importManualBinding(await file.text());
+                } catch (error) {
+                  setManualBindingError(error instanceof Error ? error.message : String(error));
+                }
+              }}
+            />
+            <button
+              className="btn"
+              type="button"
+              disabled={manualBindingBusy}
+              onClick={() => void importManualBinding(manualBindingDraft)}
+            >Import signed binding</button>
+            <button
+              className="btn secondary"
+              type="button"
+              onClick={() => manualBindingImportInput.current?.click()}
+            >Choose JSON file</button>
+            <button
+              className="btn secondary"
+              type="button"
+              onClick={() => void exportManualBinding()}
+            >Export my signed binding</button>
+          </div>
+          {manualBindingError ? <p className="note" role="alert">{manualBindingError}</p> : null}
+          {manualBindingStatus ? <p className="note" role="status">{manualBindingStatus}</p> : null}
+          {exportedBindingQr ? (
+            <div className="add-peer-card">
+              <p className="note">Scan externally, then paste or import the JSON. This QR contains only the signed public transport binding.</p>
+              <img src={exportedBindingQr} alt="QR code for the exported signed transport binding" />
+              <textarea
+                value={exportedBindingJson}
+                readOnly
+                aria-label="Exported signed transport binding JSON"
+                rows={5}
+              />
+              <button className="btn secondary" type="button" onClick={() => void copyExportedBinding()}>
+                Copy JSON
+              </button>
+            </div>
+          ) : null}
         </section>
 
         <section>

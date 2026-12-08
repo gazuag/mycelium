@@ -87,6 +87,77 @@ deployment and is not performed by installing or enabling this option. Keep
 this feature disabled until the discovery service is updated and the
 browser/Python interoperability tests have passed.
 
+### Optional signed bootstrap sources
+
+The Python peer can independently retrieve signed transport-binding lists and
+release-signed seed lists while the existing signalling service is unavailable.
+This feature is used only when the optional libp2p transport is enabled; it
+does not change the default aiortc transport or make bootstrap servers relays.
+
+Add the following optional settings to `config.env`:
+
+```sh
+MYCELIUM_BOOTSTRAP_ENDPOINTS=https://bootstrap-one.example/bindings.json;https://bootstrap-two.example/bindings.json
+MYCELIUM_BOOTSTRAP_SEED_MIRRORS=https://seed-one.example/mycelium-seeds.json;https://seed-two.example/mycelium-seeds.json
+MYCELIUM_BOOTSTRAP_RELEASE_KEY_MANIFEST=/absolute/path/to/release-key-manifest.json
+MYCELIUM_BOOTSTRAP_MINIMUM_MANIFEST_SEQUENCE=1
+MYCELIUM_BOOTSTRAP_MINIMUM_SEED_SEQUENCE=1
+```
+
+All settings are optional, and they are used only when
+`MYCELIUM_LIBP2P_ENABLED=true`. The endpoint response is a bounded JSON object
+containing `type: "MYCELIUM_TRANSPORT_BINDING_LIST"`, schema version 1, the
+exact network namespace, and signed binding records. Seed mirrors are ignored
+unless a valid root-signed release-key manifest is supplied. The manifest file
+contains public keys and signatures only; **never copy a root or release
+private key onto a peer**.
+
+The peer verifies signatures, namespace, identity, transport addresses,
+expiry, revocation and sequence numbers before caching records. SQLite keeps
+the highest-seen revision even when old record payloads are pruned. The
+persistent payload cache is bounded to 128 records per Mycelium identity;
+namespace-wide bootstrap enumeration is capped at 512 records.
+Bootstrap refresh runs independently of signalling, and cached public WebRTC
+Direct addresses can be dialled without an active signalling connection.
+
+Before a libp2p stream is exposed to the Mycelium application, both peers
+exchange a bounded signed transport-binding handshake. Python verifies that
+the remote signed binding matches the authenticated libp2p Peer ID, expected
+Mycelium identity, namespace and persistent revision history. The local peer
+also retains its signed binding and advances its revision when its address
+leases change. A successful signature still does not prove that an address
+is reachable.
+
+The first version is deliberately read-only: it downloads candidate records
+but does not publish to or administer bootstrap sources. Source URLs must use
+HTTPS. The existing signalling service and aiortc fallback remain unchanged.
+
+### Local integration test
+
+After installing `requirements-libp2p.txt` into the peer's virtual environment,
+run the Python suite with its real two-process WebRTC Direct bootstrap test
+enabled:
+
+```sh
+MYCELIUM_RUN_LIVE_LIBP2P_TESTS=1 .venv/bin/python -m unittest discover -s bot -t . -p 'test_*.py'
+```
+
+The live test uses two loopback-only peers and a local test source. It does not
+contact production services or change the public-address policy.
+
+From the repository root, the cross-runtime browser-to-Python test can be run
+with:
+
+```sh
+node experiments/browser-python-discovery-session/run.mjs
+```
+
+It starts an isolated HTTPS binding source and discovery server, closes the
+browser's discovery socket before the browser fetches the Python peer binding
+from the HTTPS source, and verifies the signed session handshake, profile
+authentication, object/FIND traffic, and reconnect. Its public-shaped test
+address is redirected to loopback only inside the test harness.
+
 ## Manage the peer
 
 ```sh

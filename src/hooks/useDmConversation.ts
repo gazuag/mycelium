@@ -30,6 +30,7 @@ export interface UseDmConversationOptions {
   dmService: DmConversationService | null;
   events: DmEvents;
   isContactKnown?: (publicKey: string) => boolean;
+  encryptionPublicKey?: string;
   refreshIntervalMs?: number;
 }
 
@@ -48,6 +49,7 @@ export function useDmConversation({
   dmService,
   events,
   isContactKnown,
+  encryptionPublicKey,
   refreshIntervalMs = 5000
 }: UseDmConversationOptions): {
   messages: ConversationMessage[];
@@ -172,6 +174,7 @@ export function useDmConversation({
     outbox,
     dmService,
     events,
+    encryptionPublicKey,
     refreshIntervalMs,
     getIdentity,
   ]);

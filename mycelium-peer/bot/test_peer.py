@@ -369,6 +369,34 @@ class TestBootstrapPeer(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(connection_profile["bio"], "I'm an automatic cache node.")
         self.assertEqual(connection_profile["encryptionPublicKey"], encryption_public_key)
 
+    async def test_signed_identity_object_is_published_to_discovery_on_request(self) -> None:
+        encryption_public_key = write_encryption_identity(self.root / "discovery-profile-key.json")
+        node = PeerNode(
+            self.identity,
+            self.store,
+            display_name="Isolated Python peer",
+            encryption_public_key=encryption_public_key,
+        )
+        self.node = node
+        socket = AsyncMock()
+        node.signalling = socket
+
+        await node._publish_identity_object_to_discovery()
+
+        socket.send.assert_awaited_once()
+        packet = json.loads(socket.send.await_args.args[0])
+        self.assertEqual(packet["type"], "DISCOVERY_PUBLISH")
+        self.assertEqual(packet["sender"], self.identity.node_id)
+        self.assertEqual(packet["recipient"], "discovery-server")
+        self.assertEqual(packet["payload"]["object"], node.identity_object)
+        self.assertTrue(validate_packet_shape(packet))
+        self.assertTrue(validate_identity_object(packet["payload"]["object"]))
+        self.assertTrue(verify_signature(
+            self.identity.public_key,
+            canonicalize({key: value for key, value in packet.items() if key != "signature"}),
+            packet["signature"],
+        ))
+
     async def test_invalid_identity_key_binding_is_rejected_before_storage(self) -> None:
         encryption_public_key = write_encryption_identity(self.root / "profile-key.json")
         invalid_profile = create_identity_object(
@@ -538,6 +566,37 @@ class TestBootstrapPeer(unittest.IsolatedAsyncioTestCase):
             and "expected_recipient=null or" in line
             for line in captured.output
         ))
+
+    async def test_authenticated_packets_accept_public_key_sender_alias(self) -> None:
+        remote = Identity.create()
+        peer = remote.node_id
+        channel = StubChannel()
+        self.node.links[peer] = StubLink(channel)
+
+        profile_packet = sign_packet(remote, new_packet(
+            remote.public_key,
+            self.identity.node_id,
+            "PROFILE_UPDATE",
+            {"profile": {"publicKey": remote.public_key, "sequence": 1}},
+        ))
+        await self.node.handle_data(
+            peer,
+            json.dumps(profile_packet, ensure_ascii=False, separators=(",", ":")),
+        )
+        self.assertIn(peer, self.node.authenticated)
+
+        ping_packet = sign_packet(remote, new_packet(
+            remote.public_key,
+            self.identity.node_id,
+            "PING",
+            {"pingId": "public-key-sender-ping", "sentAt": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")},
+        ))
+        await self.node.handle_data(
+            peer,
+            json.dumps(ping_packet, ensure_ascii=False, separators=(",", ":")),
+        )
+        self.assertEqual(channel.packets[-1]["type"], "PONG")
+        self.assertEqual(channel.packets[-1]["payload"]["pingId"], "public-key-sender-ping")
 
     async def test_authenticated_profile_handshake_and_fingerprint_binding(self) -> None:
         remote = Identity.create()

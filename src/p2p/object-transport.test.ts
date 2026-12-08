@@ -56,4 +56,15 @@ describe('PeerConnectionObjectTransport', () => {
     });
     await expect(transport.send('peer-a', packet())).rejects.toThrow('Object packet send failed');
   });
+
+  it('forwards the source manager with received object packets', () => {
+    const transport = new PeerConnectionObjectTransport(() => ({}));
+    const sourceManager = {};
+    const onPacket = vi.fn();
+    transport.onPacket(onPacket);
+
+    transport.handlePacket('peer-a', packet(), sourceManager);
+
+    expect(onPacket).toHaveBeenCalledWith('peer-a', packet(), sourceManager);
+  });
 });

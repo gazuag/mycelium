@@ -5,9 +5,14 @@ import {
   type SignedTransportBinding
 } from '../crypto/transport-binding';
 import {
+  addTransportBindingSourceObservation,
   advanceTransportBindingRevisions,
+  clearTransportBindingRecordPayload,
   loadTransportBindingHighestRevision,
-  loadTransportBindingRecord
+  loadTransportBindingRevisionRecord,
+  loadTransportBindingRecord,
+  loadTransportBindingRecords,
+  loadTransportBindingRecordsForNamespace
 } from '../storage/transport-binding-revisions';
 
 const REQUEST_TIMEOUT_MS = 15_000;
@@ -90,6 +95,74 @@ export interface TransportBindingRevisionUpdate {
   peerId: string;
   revision: number;
   expectedRevision: number;
+}
+
+export async function loadCachedTransportBindings(
+  namespace: string,
+  fingerprint: string,
+  now?: Date | number | string
+): Promise<SignedTransportBinding[]> {
+  const rows = await loadTransportBindingRecords(namespace, fingerprint);
+  return verifyCachedTransportBindingRows(namespace, rows, now);
+}
+
+export async function loadCachedTransportBindingsForNamespace(
+  namespace: string,
+  now?: Date | number | string,
+  maxRecords?: number
+): Promise<SignedTransportBinding[]> {
+  const rows = await loadTransportBindingRecordsForNamespace(namespace, maxRecords);
+  return verifyCachedTransportBindingRows(namespace, rows, now);
+}
+
+async function verifyCachedTransportBindingRows(
+  namespace: string,
+  rows: Awaited<ReturnType<typeof loadTransportBindingRecords>>,
+  now?: Date | number | string
+): Promise<SignedTransportBinding[]> {
+  const currentTime = now === undefined
+    ? Date.now()
+    : now instanceof Date
+      ? now.getTime()
+      : typeof now === 'number'
+        ? now
+        : Date.parse(now);
+  if (!Number.isFinite(currentTime)
+    || (typeof now === 'string'
+      && (new Date(currentTime).toISOString().slice(0, 19) + 'Z' !== now))) {
+    throw new TransportBindingError('INVALID_TIMESTAMP', 'now must be a valid UTC timestamp or epoch time');
+  }
+  const results: SignedTransportBinding[] = [];
+  for (const row of rows) {
+    if (row.namespace !== namespace
+      || typeof row.fingerprint !== 'string'
+      || typeof row.peerId !== 'string'
+      || !Number.isSafeInteger(row.revision) || row.revision < 0
+      || row.record === undefined) continue;
+    try {
+      const verified = await verifyTransportBinding(row.record, {
+        namespace,
+        highestSeenRevision: row.revision - 1,
+        now
+      });
+      if (verified.binding.revision !== row.revision
+        || verified.binding.peer_id !== row.peerId
+        || verified.binding.mycelium_fingerprint !== row.fingerprint
+        || verified.binding.revoked
+        || !verified.binding.address_leases.some((lease) => Date.parse(lease.expires_at) > currentTime)) {
+        throw new TransportBindingError('INVALID_CACHED_RECORD', 'Cached binding does not match its stored revision or identity');
+      }
+      results.push(structuredClone(verified));
+    } catch {
+      try {
+        await clearTransportBindingRecordPayload(namespace, row.fingerprint, row.peerId, row.revision);
+      } catch {
+        // A failed cleanup must not prevent other verified cache rows from loading.
+      }
+    }
+  }
+  return results.sort((left, right) => left.binding.mycelium_fingerprint.localeCompare(right.binding.mycelium_fingerprint)
+    || left.binding.peer_id.localeCompare(right.binding.peer_id));
 }
 
 export class TransportBindingCache {
@@ -206,9 +279,20 @@ export async function publishTransportBinding(
     binding.mycelium_fingerprint,
     binding.peer_id
   );
+  const storedHead = await loadTransportBindingRevisionRecord(
+    binding.network_namespace,
+    binding.mycelium_fingerprint,
+    binding.peer_id
+  );
+  const isLocallyPersistedCurrentRecord = storedHead?.revision === binding.revision
+    && isSameSignedRecord(storedHead.record, record);
+  const alreadyPublished = storedHead?.sourceObservations?.some((item) => item.source === 'discovery-published') === true;
+  if (isLocallyPersistedCurrentRecord && alreadyPublished) return binding.revision;
+  const isUnpublishedLocalSelfRecord = isLocallyPersistedCurrentRecord
+    && storedHead?.sourceObservations?.some((item) => item.source === 'local-self') === true;
   await verifyTransportBinding(record, {
     namespace: binding.network_namespace,
-    highestSeenRevision: expectedRevision
+    highestSeenRevision: isUnpublishedLocalSelfRecord ? binding.revision - 1 : expectedRevision
   });
   if (new TextEncoder().encode(JSON.stringify(record)).byteLength > MAX_RECORD_BYTES) {
     throw new TransportBindingError('RECORD_TOO_LARGE', 'Transport-binding record exceeds 16 KiB');
@@ -223,14 +307,22 @@ export async function publishTransportBinding(
   if (!('revision' in response) || response.revision !== binding.revision) {
     throw new TransportBindingError('INVALID_RESPONSE', 'Transport-binding PUBLISH response revision mismatch');
   }
-  await advanceTransportBindingRevisions([{
-    namespace: binding.network_namespace,
-    fingerprint: binding.mycelium_fingerprint,
-    peerId: binding.peer_id,
-    revision: binding.revision,
-    expectedRevision,
-    record
-  }]);
+  if (!isLocallyPersistedCurrentRecord) {
+    await advanceTransportBindingRevisions([{
+      namespace: binding.network_namespace,
+      fingerprint: binding.mycelium_fingerprint,
+      peerId: binding.peer_id,
+      revision: binding.revision,
+      expectedRevision,
+      record
+    }]);
+  }
+  await addTransportBindingSourceObservation(
+    binding.network_namespace,
+    binding.mycelium_fingerprint,
+    binding.peer_id,
+    { source: 'discovery-published', observedAt: new Date().toISOString() }
+  );
   return response.revision;
 }
 

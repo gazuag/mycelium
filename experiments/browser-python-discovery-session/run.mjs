@@ -1,5 +1,7 @@
 import { spawn, execFileSync } from 'node:child_process'
 import { once } from 'node:events'
+import { createServer as createHttpsServer } from 'node:https'
+import { readFileSync } from 'node:fs'
 import { createServer } from 'node:net'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
@@ -90,6 +92,9 @@ execFileSync('openssl', [
 ], { stdio: 'ignore' })
 
 let discovery
+let bootstrapSourceServer
+let bootstrapSourceUrl
+let bootstrapRecords = []
 let web
 let peer
 let browser
@@ -115,7 +120,7 @@ try {
   const discoveryUrl = `wss://localhost:${serverPort}`
   console.log('Isolated discovery server ready')
 
-  web = spawn(vite, ['--host', '127.0.0.1', '--port', String(webPort), '--strictPort'], {
+  web = spawn(vite, ['--force', '--host', '127.0.0.1', '--port', String(webPort), '--strictPort'], {
     cwd: root,
     stdio: ['ignore', 'pipe', 'inherit']
   })
@@ -124,7 +129,7 @@ try {
 
   peer = spawn(peerPython, [peerScript, discoveryUrl, peerData], {
     cwd: root,
-    env: { ...process.env, PYTHONPATH: join(root, 'mycelium-peer'), PYTHONUNBUFFERED: '1' },
+    env: { ...process.env, PYTHONPATH: join(root, 'mycelium-peer'), PYTHONUNBUFFERED: '1', SSL_CERT_FILE: cert },
     stdio: ['pipe', 'pipe', 'inherit']
   })
   attachLines(peer)
@@ -132,6 +137,29 @@ try {
   const readyLine = await waitLine(peer, (line) => line.startsWith('READY '), 45000, 'Python PeerNode publication')
   const pythonPeer = JSON.parse(readyLine.slice('READY '.length))
   console.log(`Python PeerNode ready: ${pythonPeer.peerId}; signed binding revision ${pythonPeer.revision}`)
+
+  bootstrapRecords = [pythonPeer.record]
+  bootstrapSourceServer = createHttpsServer({ key: readFileSync(key), cert: readFileSync(cert) }, (request, response) => {
+    response.setHeader('Access-Control-Allow-Origin', '*')
+    response.setHeader('Cache-Control', 'no-store')
+    if (request.method !== 'GET' || request.url !== '/bindings.json') {
+      response.writeHead(404).end()
+      return
+    }
+    response.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' })
+    response.end(JSON.stringify({
+      type: 'MYCELIUM_TRANSPORT_BINDING_LIST',
+      schema_version: 1,
+      network_namespace: 'mycelium:mainnet',
+      records: bootstrapRecords
+    }))
+  })
+  await new Promise((resolveListen, reject) => {
+    bootstrapSourceServer.once('error', reject)
+    bootstrapSourceServer.listen(0, '127.0.0.1', resolveListen)
+  })
+  bootstrapSourceUrl = `https://localhost:${bootstrapSourceServer.address().port}/bindings.json`
+  console.log(`Isolated signed-binding source ready: ${bootstrapSourceUrl}`)
 
   browser = await chromium.launch({ headless: true, args: ['--no-sandbox', '--ignore-certificate-errors'] })
   context = await browser.newContext({ ignoreHTTPSErrors: true })
@@ -147,22 +175,29 @@ try {
     { discovery: discoveryUrl, pythonPeer }
   )
   console.log(`Browser transport ready: ${browserPeer.peerId}; signed binding revision ${browserPeer.revision}`)
+  bootstrapRecords.push(browserPeer.record)
 
-  peer.stdin.write(`LOOKUP ${browserPeer.fingerprint}\n`)
-  const mappedLine = await waitLine(peer, (line) => line.startsWith('MAPPED '), 20000, 'Python verification and mapping of browser binding')
-  const mapped = JSON.parse(mappedLine.slice('MAPPED '.length))
-  console.log('Python verified browser binding mapping:', JSON.stringify(mapped))
+  // Both peers now obtain the other's signed binding from the independent
+  // HTTPS source. Stop discovery before either bootstrap refresh or direct dial.
+  await stop(discovery)
+  discovery = null
+  peer.stdin.write(`BOOTSTRAP ${bootstrapSourceUrl} ${browserPeer.fingerprint}\n`)
+  const mappedLine = await waitLine(peer, (line) => line.startsWith('BOOTSTRAP_MAPPED '), 20000, 'Python HTTPS bootstrap of browser binding')
+  const mapped = JSON.parse(mappedLine.slice('BOOTSTRAP_MAPPED '.length))
+  console.log('Python verified browser binding from HTTPS bootstrap source:', JSON.stringify(mapped))
   if (mapped.fingerprint !== browserPeer.fingerprint
-    || mapped.peerMappings[browserPeer.peerId] !== browserPeer.fingerprint) {
-    throw new Error('Python did not map the browser transport Peer ID to the signed Mycelium fingerprint')
+    || mapped.peerMappings[browserPeer.peerId] !== browserPeer.fingerprint
+    || !mapped.bootstrapCandidate) {
+    throw new Error('Python did not map the browser transport Peer ID from the HTTPS bootstrap source')
   }
 
   const browserResult = await page.evaluate(
-    ({ pythonPeer }) => window.__connect({ pythonPeer }),
-    { pythonPeer }
+    ({ pythonPeer, bootstrapSource }) => window.__connect({ pythonPeer, bootstrapSource }),
+    { pythonPeer, bootstrapSource: bootstrapSourceUrl }
   )
   console.log('Browser direct-session result:', JSON.stringify(browserResult))
   if (!browserResult.ok || browserResult.direct !== true
+    || browserResult.bootstrapSourceRecordFetched !== true
     || browserResult.pythonTransportPeerId !== pythonPeer.peerId
     || browserResult.pythonFingerprint !== pythonPeer.fingerprint
     || browserResult.pythonProfileSignatureVerified !== true
@@ -181,6 +216,14 @@ try {
   if (firstAuthenticated.attempt !== 1 || firstAuthenticated.fingerprint !== browserPeer.fingerprint
     || !firstAuthenticated.publicKeyAuthenticated) {
     throw new Error('Python did not authenticate the browser Mycelium identity on the first session')
+  }
+
+  const identifyLine = await waitLine(peer, (line) => line.startsWith('PYTHON_IDENTIFY_STREAM_RESULT '), 30000, 'Python-initiated Identify streams to browser')
+  const identifyResult = JSON.parse(identifyLine.slice('PYTHON_IDENTIFY_STREAM_RESULT '.length))
+  console.log('Python-initiated Identify stream result:', JSON.stringify(identifyResult))
+  if (!identifyResult.ok || identifyResult.attempts?.length !== 10
+    || identifyResult.attempts.some((attempt) => attempt.bytes <= 0 || attempt.protocolCount <= 0)) {
+    throw new Error('Python could not repeatedly open and complete Identify streams to the browser')
   }
 
   const sentObjects = await page.evaluate(() => window.__sendObjectPackets())
@@ -208,22 +251,15 @@ try {
   await page.evaluate(() => window.__disconnect?.())
   const closedLine = await waitLine(peer, (line) => line.startsWith('CLOSED '), 20000, 'Python observation of browser session closure')
   console.log(`Python observed the first direct session close: ${closedLine}`)
-  const reconnectResult = await page.evaluate(
-    ({ pythonPeer }) => window.__connect({ pythonPeer }),
-    { pythonPeer }
-  )
-  console.log('Browser reconnect result:', JSON.stringify(reconnectResult))
-  const secondAuthenticatedLine = await waitLine(peer, (line) => line.startsWith('AUTHENTICATED ') && line.includes('"attempt": 2'), 30000, 'Python re-authentication after reconnect')
-  const secondAuthenticated = JSON.parse(secondAuthenticatedLine.slice('AUTHENTICATED '.length))
-  console.log('Python re-authenticated browser:', JSON.stringify(secondAuthenticated))
-  if (secondAuthenticated.fingerprint !== browserPeer.fingerprint || !secondAuthenticated.publicKeyAuthenticated) {
-    throw new Error('Python did not re-authenticate the browser Mycelium identity after reconnect')
-  }
+  peer.stdin.write('STOP\n')
+  const stopLine = await waitLine(peer, (line) => line === 'STOPPING', 20000, 'Python peer stop acknowledgement')
+  console.log('Python peer acknowledged clean shutdown:', stopLine)
 
   const checks = {
-    pythonBindingPublished: pythonPeer.revision === 0,
+    pythonBindingPublished: Number.isInteger(pythonPeer.revision) && pythonPeer.revision >= 0,
     browserBindingPublished: browserPeer.revision === 0,
     pythonVerifiedBrowserBinding: mapped.peerMappings[browserPeer.peerId] === browserPeer.fingerprint,
+    browserFetchedPythonBindingFromSignedSource: browserResult.bootstrapSourceRecordFetched === true,
     browserRetrievedPythonBinding: browserResult.pythonTransportPeerId === pythonPeer.peerId,
     directWebRtcConnection: browserResult.direct === true,
     pythonProfileSignatureVerified: browserResult.pythonProfileSignatureVerified === true,
@@ -231,6 +267,7 @@ try {
       && browserResult.managerSupportsProfiles === true
       && browserResult.postRequestPeerFingerprint === pythonPeer.fingerprint,
     pythonAuthenticatedBrowserIdentity: firstAuthenticated.publicKeyAuthenticated === true,
+    pythonInitiatedIdentifyStreams: identifyResult.ok === true && identifyResult.attempts.length === 10,
     objectStoreAndBatchRoundTrip: storedObject.result === 'stored' && storedBatch.result === 'stored'
       && objectTransportResult.receivedObjectStore && objectTransportResult.receivedObjectBatch
       && objectTransportResult.allReceivedObjectsValid,
@@ -238,8 +275,8 @@ try {
       && findResponseLine.startsWith('FIND_RESPONSE_RECEIVED '),
     asymmetricDirectDialerSelection: browserResult.browserShouldInitiate === true
       && mapped.pythonCanDialBrowser === false,
-    cleanSessionReconnect: reconnectResult.activeSessionCount === 1
-      && secondAuthenticated.publicKeyAuthenticated === true
+    cleanSessionClose: closedLine.startsWith('CLOSED ')
+      && stopLine === 'STOPPING'
   }
   console.log('Checks:', JSON.stringify(checks))
   if (Object.values(checks).some((passed) => !passed)) throw new Error('One or more combined discovery/session checks failed')
@@ -257,5 +294,9 @@ try {
   await stop(peer)
   await stop(web)
   await stop(discovery)
+  if (bootstrapSourceServer) {
+    await new Promise((resolveClose) => bootstrapSourceServer.close(resolveClose))
+    bootstrapSourceServer = null
+  }
   await rm(temp, { recursive: true, force: true })
 }

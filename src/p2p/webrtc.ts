@@ -69,6 +69,8 @@ export interface PeerDataChannel {
 
 export interface PeerConnectionManagerOptions {
   externalTransport?: boolean;
+  expectedRemotePublicKey?: string;
+  onPeerIntroductionsPacket?: (peerId: string, packet: MyceliumPacket) => void;
 }
 
 function createInertPeerConnection(): RTCPeerConnection {
@@ -121,6 +123,8 @@ export class PeerConnectionManager {
   private pendingLocalIceSignals: PeerSignalMessage[] = [];
   private destroyed = false;
   private readonly externalTransport: boolean;
+  private readonly expectedRemotePublicKey?: string;
+  private readonly onPeerIntroductionsPacket?: PeerConnectionManagerOptions['onPeerIntroductionsPacket'];
   private awaitingIncomingChannel = false;
   private offerRecoveryTimerId: ReturnType<typeof globalThis.setTimeout> | null = null;
   private pendingIdentityProfileRequestId: string | null = null;
@@ -165,6 +169,8 @@ export class PeerConnectionManager {
     this.capabilities = capabilities;
     this.softwareVersion = softwareVersion;
     this.externalTransport = options.externalTransport === true;
+    this.expectedRemotePublicKey = options.expectedRemotePublicKey;
+    this.onPeerIntroductionsPacket = options.onPeerIntroductionsPacket;
     if (this.externalTransport) {
       this.localConnectionId = `libp2p-${nextConnectionId++}`;
       this.connectionCreatedAt = Date.now();
@@ -322,7 +328,10 @@ export class PeerConnectionManager {
     this.clearIdentityProfileRequest(false);
     this.remoteCapabilities.clear();
     this.dataChannel = channel;
-    this.dataChannel.onopen = () => {
+    let openHandled = false;
+    const handleOpen = () => {
+      if (openHandled) return;
+      openHandled = true;
       if (this.dataChannel !== channel) {
         this.onEvent(peerId, `${this.connectionLabel()} ignoring stale data channel open label=${channel.label} id=${channel.id ?? '<unknown>'}`);
         channel.close();
@@ -337,6 +346,11 @@ export class PeerConnectionManager {
       this.startPingLoop();
       this.onOpen(peerId);
     };
+    this.dataChannel.onopen = handleOpen;
+    // External transports may complete their authenticated preamble before
+    // the application manager is attached. Treat an already-open channel as
+    // opened so HELLO/PROFILE_REQUEST are not silently missed.
+    if (channel.readyState === 'open') queueMicrotask(handleOpen);
     this.dataChannel.onclose = () => {
       if (this.dataChannel !== channel) {
         this.onEvent(peerId, `${this.connectionLabel()} ignoring stale data channel close label=${channel.label} id=${channel.id ?? '<unknown>'}`);
@@ -388,6 +402,10 @@ export class PeerConnectionManager {
         if (Array.isArray(objects)) {
           this.onObjectsBatch(peerId, objects as DistributedObject[], parseFeedPageMetadata(packet.payload?.page));
         }
+        return;
+      }
+      case 'DM_DELIVERY_ACK': {
+        this.onObjectPacket?.(peerId, packet as ObjectPacket);
         return;
       }
       case 'FIND':
@@ -443,6 +461,11 @@ export class PeerConnectionManager {
         if (metadata && typeof metadata === 'object') {
           this.onMetadata(peerId, metadata as PeerMetadata, packet as MyceliumPacket);
         }
+        return;
+      }
+      case 'PEER_INTRODUCTIONS_REQUEST':
+      case 'PEER_INTRODUCTIONS_RESPONSE': {
+        this.onPeerIntroductionsPacket?.(peerId, packet as MyceliumPacket);
         return;
       }
       case 'POST_REQUEST': {
@@ -530,13 +553,26 @@ export class PeerConnectionManager {
   private async sendPacket(
     type: Parameters<typeof buildPacket>[2],
     payload: Record<string, unknown>,
-    requireOpenChannel = false
+    requireOpenChannel = false,
+    maxPacketBytes?: number,
+    requireSignature = false
   ) {
     if (!this.remoteId) {
       if (requireOpenChannel) throw new Error('Peer is unavailable');
       return;
     }
     const packet = await buildPacket(this.localId, this.remoteId, type, payload, this.packetSigner);
+    if (requireSignature && packet.signature === 'unsigned-v1') {
+      throw new Error('Authentication profile packets must be signed');
+    }
+    if ((type === 'PEER_INTRODUCTIONS_REQUEST' || type === 'PEER_INTRODUCTIONS_RESPONSE')
+      && packet.signature === 'unsigned-v1') {
+      throw new Error('Peer-introduction packets must be signed');
+    }
+    const wire = JSON.stringify(packet);
+    if (maxPacketBytes !== undefined && new TextEncoder().encode(wire).byteLength > maxPacketBytes) {
+      throw new Error('Peer packet exceeds its transport size limit');
+    }
     if (!requireOpenChannel) {
       this.sendData(packet);
       return;
@@ -544,7 +580,7 @@ export class PeerConnectionManager {
     const channel = this.dataChannel;
     if (!channel || channel.readyState !== 'open') throw new Error('Peer is unavailable');
     try {
-      channel.send(JSON.stringify(packet));
+      channel.send(wire);
     } catch {
       throw new Error('Peer packet send failed');
     }
@@ -599,6 +635,36 @@ export class PeerConnectionManager {
 
   public sendMetadata(metadata: PeerMetadata) {
     void this.sendPacket('PROFILE_UPDATE', { profile: metadata });
+  }
+
+  public async sendAuthenticationProfile(publicKey: string, sequence: number): Promise<void> {
+    if (!this.externalTransport) {
+      throw new Error('Authentication profiles require external transport mode');
+    }
+    if (typeof publicKey !== 'string' || !publicKey.trim()
+      || !Number.isSafeInteger(sequence) || sequence < 1) {
+      throw new Error('Invalid authentication profile');
+    }
+    if (!this.packetSigner) throw new Error('Authentication profiles require a packet signer');
+    await this.sendPacket(
+      'PROFILE_UPDATE',
+      { profile: { publicKey, sequence } },
+      true,
+      undefined,
+      true
+    );
+  }
+
+  public getExpectedRemotePublicKey(): string | undefined {
+    return this.expectedRemotePublicKey;
+  }
+
+  public sendPeerIntroductionsPacket(
+    type: 'PEER_INTRODUCTIONS_REQUEST' | 'PEER_INTRODUCTIONS_RESPONSE',
+    payload: Record<string, unknown>
+  ): Promise<void> {
+    if (!this.packetSigner) throw new Error('Peer-introduction packets require a packet signer');
+    return this.sendPacket(type, payload, true, 32 * 1024);
   }
 
   public requestProfile() {

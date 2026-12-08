@@ -1,8 +1,9 @@
 import { spawn, execFileSync } from 'node:child_process'
 import { once } from 'node:events'
 import { createServer } from 'node:net'
+import { createServer as createHttpsServer } from 'node:https'
 import { mkdtemp, rm } from 'node:fs/promises'
-import { existsSync } from 'node:fs'
+import { existsSync, readFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -71,6 +72,47 @@ function waitLine(child, matcher, timeoutMs, label) {
   })
 }
 
+async function startBootstrapSource() {
+  let records = []
+  const server = createHttpsServer({
+    key: readFileSync(key),
+    cert: readFileSync(cert)
+  }, (request, response) => {
+    response.setHeader('Access-Control-Allow-Origin', '*')
+    response.setHeader('Access-Control-Allow-Methods', 'GET, OPTIONS')
+    response.setHeader('Access-Control-Allow-Headers', 'Content-Type')
+    response.setHeader('Cache-Control', 'no-store')
+    if (request.method === 'OPTIONS') {
+      response.writeHead(204)
+      response.end()
+      return
+    }
+    if (request.method !== 'GET' || request.url !== '/bindings.json') {
+      response.writeHead(404)
+      response.end()
+      return
+    }
+    response.setHeader('Content-Type', 'application/json')
+    response.writeHead(200)
+    response.end(JSON.stringify({
+      type: 'MYCELIUM_TRANSPORT_BINDING_LIST',
+      schema_version: 1,
+      network_namespace: 'mycelium:mainnet',
+      records
+    }))
+  })
+  await new Promise((resolveListen, reject) => {
+    server.once('error', reject)
+    server.listen(0, '127.0.0.1', resolveListen)
+  })
+  const address = server.address()
+  return {
+    url: `https://127.0.0.1:${address.port}/bindings.json`,
+    setRecords(nextRecords) { records = [...nextRecords] },
+    close: () => new Promise(resolveClose => server.close(resolveClose))
+  }
+}
+
 async function stop(child) {
   if (!child || child.exitCode !== null || child.signalCode !== null) return
   child.kill('SIGTERM')
@@ -86,6 +128,14 @@ async function waitForApp(page, label) {
   }, null, { timeout: 45_000 })
   const state = await page.evaluate(() => window.__MYCELIUM_E2E__.state())
   console.log(`${label} app ready: ${state.identityId}`)
+  return state.identityId
+}
+
+async function waitForAppOffline(page, label) {
+  await page.waitForFunction(() => typeof window.__MYCELIUM_E2E__?.state === 'function', null, { timeout: 30_000 })
+  await page.waitForFunction(() => Boolean(window.__MYCELIUM_E2E__?.state()?.identityId), null, { timeout: 30_000 })
+  const state = await page.evaluate(() => window.__MYCELIUM_E2E__.state())
+  console.log(label + ' app ready without signalling: ' + state.identityId)
   return state.identityId
 }
 
@@ -155,7 +205,7 @@ execFileSync('openssl', ['req', '-x509', '-newkey', 'rsa:2048', '-nodes',
   '-keyout', key, '-out', cert, '-days', '1', '-subj', '/CN=localhost',
   '-addext', 'subjectAltName=DNS:localhost,IP:127.0.0.1'], { stdio: 'ignore' })
 
-let discovery, relay, web, browser
+let discovery, relay, web, browser, bootstrapSource
 const contexts = []
 try {
   const startDiscovery = async () => {
@@ -184,6 +234,7 @@ try {
     return { child, multiaddr: line.slice('RELAY_DIAL_MULTIADDR='.length).trim() }
   }
 
+  bootstrapSource = await startBootstrapSource()
   if (discoveryStartDelayMs === 0) discovery = await startDiscovery()
   const discoveryUrl = 'wss://localhost:' + signalPort
   const initialRelay = await startRelay()
@@ -194,7 +245,8 @@ try {
     cwd: root,
     env: { ...process.env, PATH: `${dirname(process.execPath)}:${process.env.PATH ?? ''}`, VITE_SIGNAL_SERVER_URL: discoveryUrl,
       VITE_LIBP2P_RELAY_MULTIADDR: relayMultiaddr,
-      VITE_LIBP2P_RUNTIME_ENABLED: 'true', VITE_E2E_TEST_API: 'true' },
+      VITE_LIBP2P_RUNTIME_ENABLED: 'true', VITE_E2E_TEST_API: 'true',
+      VITE_BOOTSTRAP_ENDPOINTS: bootstrapSource.url },
     stdio: ['ignore', 'pipe', 'inherit']
   })
   attachLines(web, 'vite')
@@ -217,6 +269,13 @@ try {
       const state = window.__MYCELIUM_E2E__?.state()
       return state && (state.signallingStatus === 'error' || state.signallingStatus === 'closed')
     }, { timeout: 30_000 })))
+    // Require each browser to have started libp2p and produced a signed local
+    // binding while the discovery/signalling server is still offline.
+    await Promise.all(pages.map(({ page }) => page.waitForFunction(() => {
+      const state = window.__MYCELIUM_E2E__?.state()
+      return state?.logs.some(line => line.includes('Starting additive browser libp2p transport runtime'))
+        && state.localBootstrapBindingAvailable
+    }, { timeout: 30_000 })))
     await new Promise(resolve => setTimeout(resolve, discoveryStartDelayMs))
     discovery = await startDiscovery()
   }
@@ -227,26 +286,30 @@ try {
   ])
   if (peerA === peerB) throw new Error('The two browser contexts unexpectedly share a Mycelium identity')
 
-  await Promise.all([
-    pages[0].page.waitForFunction(peer => window.__MYCELIUM_E2E__.state().contacts.some(contact => contact.peerId === peer), peerB, { timeout: 30_000 }),
-    pages[1].page.waitForFunction(peer => window.__MYCELIUM_E2E__.state().contacts.some(contact => contact.peerId === peer), peerA, { timeout: 30_000 })
-  ])
-
   await Promise.all(pages.map(({ page }) => page.waitForFunction(() =>
     window.__MYCELIUM_E2E__.state().logs.some(line => line.includes('binding published')),
   null, { timeout: 60_000 })))
 
-  await Promise.all(pages.map(({ page }, index) => page.waitForFunction((peerId) => {
-    const state = window.__MYCELIUM_E2E__.state()
-    return state.connectedPeers.includes(peerId)
-      && state.logs.some(line => line.includes('Established libp2p application session')
-        || line.includes('Accepted verified libp2p transport session'))
-  }, index === 0 ? peerB : peerA, { timeout: 30_000 })))
+  try {
+    await Promise.all(pages.map(({ page }, index) => page.waitForFunction((peerId) => {
+      const state = window.__MYCELIUM_E2E__.state()
+      return state.connectedPeers.includes(peerId)
+        && state.logs.some(line => line.includes('Established libp2p application session')
+          || line.includes('Accepted self-authenticated libp2p transport session'))
+    }, index === 0 ? peerB : peerA, { timeout: 30_000 })))
+  } catch (error) {
+    const states = await Promise.all(pages.map(({ page }) => page.evaluate(() => {
+      const state = window.__MYCELIUM_E2E__.state()
+      return { identity: state.identity, connectedPeers: state.connectedPeers, contacts: state.contacts, logs: state.logs.slice(-80) }
+    })))
+    console.error('Peer-session diagnostics:', JSON.stringify(states, null, 2))
+    throw error
+  }
 
   const finalA = await pages[0].page.evaluate(() => window.__MYCELIUM_E2E__.state())
   const finalB = await pages[1].page.evaluate(() => window.__MYCELIUM_E2E__.state())
-  const libp2pA = finalA.logs.some(line => line.includes('Established libp2p application session') || line.includes('Accepted verified libp2p transport session'))
-  const libp2pB = finalB.logs.some(line => line.includes('Established libp2p application session') || line.includes('Accepted verified libp2p transport session'))
+  const libp2pA = finalA.logs.some(line => line.includes('Established libp2p application session') || line.includes('Accepted self-authenticated libp2p transport session'))
+  const libp2pB = finalB.logs.some(line => line.includes('Established libp2p application session') || line.includes('Accepted self-authenticated libp2p transport session'))
   const runtimeStartsA = finalA.logs.filter(line => line.includes('Starting additive browser libp2p transport runtime')).length
   const runtimeStartsB = finalB.logs.filter(line => line.includes('Starting additive browser libp2p transport runtime')).length
   const legacyFallbackA = finalA.logs.some(line => line.includes('Libp2p session to ') && line.includes('falling back to WebRTC'))
@@ -262,6 +325,50 @@ try {
   ) !== null, 'local app libp2p transport smoke test', { timeout: 20_000 })
   const findResult = await pages[1].page.evaluate(({ objectId, peerId }) => window.__MYCELIUM_E2E__.findObject(objectId, peerId), { objectId, peerId: peerA })
   if (!findResult.found) throw new Error('The remote browser could not FIND the post sent over the libp2p app session')
+
+  // A connected peer must exchange the authenticated encryption key needed for DMs.
+  await Promise.all([
+    pages[0].page.waitForFunction(peerId => window.__MYCELIUM_E2E__.state().contacts
+      .some(contact => contact.peerId === peerId && contact.dmEncryptionKeyAvailable),
+    peerB, { timeout: 20_000 }),
+    pages[1].page.waitForFunction(peerId => window.__MYCELIUM_E2E__.state().contacts
+      .some(contact => contact.peerId === peerId && contact.dmEncryptionKeyAvailable),
+    peerA, { timeout: 20_000 })
+  ])
+  const dmText = 'libp2p encrypted direct-message round trip'
+  const dmResult = await pages[0].page.evaluate(({ peerId, plaintext }) =>
+    window.__MYCELIUM_E2E__.sendDirectMessage(peerId, plaintext),
+  { peerId: peerB, plaintext: dmText })
+  if (dmResult.status !== 'sent') {
+    throw new Error(`Connected peer did not have a usable DM encryption key: ${dmResult.status}`)
+  }
+  await pages[1].page.waitForFunction(async ({ peerId, plaintext }) => {
+    const messages = await window.__MYCELIUM_E2E__.readConversation(peerId)
+    return messages.some(message => message.status === 'ok' && message.text === plaintext)
+  }, { peerId: peerA, plaintext: dmText }, { timeout: 20_000 })
+
+  await pages[0].page.waitForFunction(async ({ peerId, plaintext }) => {
+    const messages = await window.__MYCELIUM_E2E__.readConversation(peerId)
+    return messages.some(message => message.status === 'ok'
+      && message.text === plaintext && message.delivery === 'delivered')
+  }, { peerId: peerB, plaintext: dmText }, { timeout: 20_000 })
+
+  const reverseDmText = 'libp2p encrypted direct-message reverse round trip'
+  const reverseDmResult = await pages[1].page.evaluate(({ peerId, plaintext }) =>
+    window.__MYCELIUM_E2E__.sendDirectMessage(peerId, plaintext),
+  { peerId: peerA, plaintext: reverseDmText })
+  if (reverseDmResult.status !== 'sent') {
+    throw new Error(`Reverse direct messaging failed: ${reverseDmResult.status}`)
+  }
+  await pages[0].page.waitForFunction(async ({ peerId, plaintext }) => {
+    const messages = await window.__MYCELIUM_E2E__.readConversation(peerId)
+    return messages.some(message => message.status === 'ok' && message.text === plaintext)
+  }, { peerId: peerB, plaintext: reverseDmText }, { timeout: 20_000 })
+  await pages[1].page.waitForFunction(async ({ peerId, plaintext }) => {
+    const messages = await window.__MYCELIUM_E2E__.readConversation(peerId)
+    return messages.some(message => message.status === 'ok'
+      && message.text === plaintext && message.delivery === 'delivered')
+  }, { peerId: peerA, plaintext: reverseDmText }, { timeout: 20_000 })
 
   const soakResults = []
   if (soakDurationMs > 0) {
@@ -327,6 +434,7 @@ try {
     const targetLabel = targetIndex === 0 ? 'browser-a' : 'browser-b'
     const targetPage = pages[targetIndex].page
     const remotePage = pages[remoteIndex].page
+    const remoteLogsBeforeReload = await remotePage.evaluate(() => window.__MYCELIUM_E2E__.state().logs.length)
 
     const disconnectObserved = remotePage.waitForFunction(peerId =>
       !window.__MYCELIUM_E2E__.state().connectedPeers.includes(peerId),
@@ -360,11 +468,15 @@ try {
       targetPeerId, { timeout: 30_000 })
     ])
 
-    const [currentA, currentB] = await Promise.all(pages.map(({ page }) =>
-      page.evaluate(() => window.__MYCELIUM_E2E__.state())))
-    const fallback = [currentA, currentB].some(state =>
-      state.logs.some(line => line.includes('Libp2p session to ') && line.includes('falling back to WebRTC')))
-    if (fallback) throw new Error(`Browser reload cycle ${cycle + 1} fell back to legacy WebRTC`)
+    const remoteStateAfterReload = await remotePage.evaluate(() => window.__MYCELIUM_E2E__.state())
+    const fallbackLogs = [
+      ...stateAfterReload.logs.filter(line => line.includes('Libp2p session to ') && line.includes('falling back to WebRTC')),
+      ...remoteStateAfterReload.logs.slice(remoteLogsBeforeReload)
+        .filter(line => line.includes('Libp2p session to ') && line.includes('falling back to WebRTC'))
+    ]
+    if (fallbackLogs.length) {
+      throw new Error('Browser reload cycle ' + (cycle + 1) + ' fell back to legacy WebRTC: ' + fallbackLogs.join(' | '))
+    }
 
     const runtimeStarts = stateAfterReload.logs.filter(line =>
       line.includes('Starting additive browser libp2p transport runtime')).length
@@ -388,6 +500,32 @@ try {
       throw new Error(`Remote browser could not FIND the post from reload cycle ${cycle + 1}`)
     }
 
+    await Promise.all([
+      targetPage.waitForFunction(peerId => window.__MYCELIUM_E2E__.state().contacts
+        .some(contact => contact.peerId === peerId && contact.dmEncryptionKeyAvailable),
+      remotePeerId, { timeout: 20_000 }),
+      remotePage.waitForFunction(peerId => window.__MYCELIUM_E2E__.state().contacts
+        .some(contact => contact.peerId === peerId && contact.dmEncryptionKeyAvailable),
+      targetPeerId, { timeout: 20_000 })
+    ])
+    const reloadDmText = `encrypted DM after reload cycle ${cycle + 1}`
+    const reloadDmResult = await targetPage.evaluate(({ peerId, plaintext }) =>
+      window.__MYCELIUM_E2E__.sendDirectMessage(peerId, plaintext),
+    { peerId: remotePeerId, plaintext: reloadDmText })
+    if (reloadDmResult.status !== 'sent') {
+      throw new Error(`Direct messaging failed after reload cycle ${cycle + 1}: ${reloadDmResult.status}`)
+    }
+    await remotePage.waitForFunction(async ({ peerId, plaintext }) => {
+      const messages = await window.__MYCELIUM_E2E__.readConversation(peerId)
+      return messages.some(message => message.status === 'ok' && message.text === plaintext)
+    }, { peerId: targetPeerId, plaintext: reloadDmText }, { timeout: 20_000 })
+
+    await targetPage.waitForFunction(async ({ peerId, plaintext }) => {
+      const messages = await window.__MYCELIUM_E2E__.readConversation(peerId)
+      return messages.some(message => message.status === 'ok'
+        && message.text === plaintext && message.delivery === 'delivered')
+    }, { peerId: remotePeerId, plaintext: reloadDmText }, { timeout: 20_000 })
+
     reloadResults.push({
       cycle: cycle + 1,
       reloadedPeer: targetLabel,
@@ -395,6 +533,7 @@ try {
       transportPeerIdStable: true,
       runtimeStarts,
       legacyFallback: false,
+      encryptedDirectMessageVerified: true,
       postObjectId
     })
   }
@@ -461,6 +600,7 @@ try {
         : null
   const outageDurationMs = discoveryOutageDurationMs || relayOutageDurationMs || helperOutageDurationMs
   const outageResults = []
+  let newPeerResult = null
   if (outageMode && outageDurationMs > 0) {
     if (outageMode === 'discovery' || outageMode === 'helpers') {
       console.log('Stopping the isolated discovery server')
@@ -473,6 +613,82 @@ try {
       relay = null
     }
     console.log('Keeping both browser pages alive during the ' + outageMode + ' outage')
+    if (outageMode === 'discovery') {
+      const seedBinding = await pages[0].page.evaluate(() => window.__MYCELIUM_E2E__.getLocalBootstrapBinding())
+      if (!seedBinding) throw new Error('Browser A has no local signed bootstrap binding to seed a new peer')
+      bootstrapSource.setRecords([seedBinding])
+      console.log('Published Browser A signed binding to the isolated HTTPS bootstrap source')
+      const remoteContent = 'P2P-only discovery from a new browser with discovery offline'
+      const remoteObjectId = await pages[1].page.evaluate(value =>
+        window.__MYCELIUM_E2E__.createLocalTestPost(value), remoteContent)
+
+      const thirdContext = await browser.newContext({ ignoreHTTPSErrors: true })
+      contexts.push(thirdContext)
+      const thirdPage = await thirdContext.newPage()
+      thirdPage.on('console', message => { if (message.type() === 'error') console.error('[browser-c console]', message.text()) })
+      thirdPage.on('pageerror', error => console.error('[browser-c page]', error.message))
+      await thirdPage.goto('http://127.0.0.1:' + webPort + '/', { waitUntil: 'domcontentloaded' })
+      const peerC = await waitForAppOffline(thirdPage, 'browser-c')
+      if (peerC === peerA || peerC === peerB) throw new Error('New browser unexpectedly reused an existing Mycelium identity')
+      await thirdPage.waitForFunction(() => {
+        const state = window.__MYCELIUM_E2E__.state()
+        return state.localBootstrapBindingAvailable && state.bootstrapCoordinatorReady
+      }, null, { timeout: 30_000 })
+      await thirdPage.evaluate(() => window.__MYCELIUM_E2E__.refreshBootstrap())
+      const bootstrapState = await thirdPage.evaluate(() => window.__MYCELIUM_E2E__.state())
+      if (!bootstrapState.bootstrapCandidateIds.includes(peerA)) {
+        throw new Error('New browser did not discover Browser A from the HTTPS signed-binding source')
+      }
+      console.log('New-peer bootstrap candidates:', JSON.stringify({
+        identityId: bootstrapState.identityId,
+        localTransportPeerId: bootstrapState.localTransportPeerId,
+        candidates: bootstrapState.bootstrapCandidateIds,
+        connectedPeers: bootstrapState.connectedPeers,
+        bootstrapLogs: bootstrapState.logs.filter(line => /bootstrap|libp2p|transport binding/i.test(line)).slice(-30)
+      }, null, 2))
+      try {
+        await Promise.all([
+          thirdPage.waitForFunction(peerId => window.__MYCELIUM_E2E__.state().connectedPeers.includes(peerId),
+            peerA, { timeout: 45_000 }),
+          pages[0].page.waitForFunction(peerId => window.__MYCELIUM_E2E__.state().connectedPeers.includes(peerId),
+            peerC, { timeout: 45_000 })
+        ])
+      } catch (error) {
+        const diagnostics = await Promise.all([thirdPage, pages[0].page].map(page => page.evaluate(() => {
+          const state = window.__MYCELIUM_E2E__.state()
+          return { identityId: state.identityId, connectedPeers: state.connectedPeers, contacts: state.contacts, logs: state.logs.slice(-80) }
+        })))
+        console.error('New-peer bootstrap diagnostics:', JSON.stringify(diagnostics, null, 2))
+        throw error
+      }
+      await thirdPage.evaluate(() => window.__MYCELIUM_E2E__.fetchP2PDiscovery())
+      const newPeerDiscoveryDiagnostics = await thirdPage.evaluate(async ({ objectId, peerId }) => ({
+        state: window.__MYCELIUM_E2E__.state(),
+        directFind: await window.__MYCELIUM_E2E__.findObject(objectId, peerId)
+      }), { objectId: remoteObjectId, peerId: peerA })
+      console.log('New-peer P2P Discover diagnostics:', JSON.stringify({
+        connectedPeers: newPeerDiscoveryDiagnostics.state.connectedPeers,
+        discoveryPostIds: newPeerDiscoveryDiagnostics.state.discoveryPostIds,
+        directFind: newPeerDiscoveryDiagnostics.directFind,
+        logs: newPeerDiscoveryDiagnostics.state.logs.slice(-50)
+      }, null, 2))
+      await thirdPage.waitForFunction(objectId =>
+        window.__MYCELIUM_E2E__.state().discoveryPostIds.includes(objectId),
+      remoteObjectId, { timeout: 30_000 })
+      const newPeerState = await thirdPage.evaluate(() => window.__MYCELIUM_E2E__.state())
+      if (newPeerState.signallingStatus === 'connected') {
+        throw new Error('The new browser unexpectedly connected to the discovery server during the outage')
+      }
+      newPeerResult = {
+        peerC,
+        seededFrom: peerA,
+        connectedWithoutDiscovery: true,
+        discoveredPostFromBrowserB: remoteObjectId,
+        p2pDiscoverWorked: true,
+        discoveryServerConnected: false
+      }
+      console.log('PASS: new browser fetched Browser A from the HTTPS signed-binding source, joined with discovery offline, and discovered Browser B content via P2P FIND')
+    }
     const outageDeadline = Date.now() + outageDurationMs
     let iteration = 0
     while (Date.now() < outageDeadline) {
@@ -733,6 +949,7 @@ try {
     legacyFallback: [legacyFallbackA, legacyFallbackB],
     objectId,
     findResult,
+    encryptedDirectMessage: { status: dmResult.status, decryptedByBrowserB: true },
     browserReloadRecovery: true,
     discoveryStartDelayMs,
     freezeResult,
@@ -742,6 +959,7 @@ try {
     outageMode,
     outageDurationMs,
     outageResults,
+    newPeerResult,
     helpersRestored,
     postOutageRecovery,
     reloadCycles,
@@ -763,7 +981,10 @@ try {
       const pages = context.pages()
       for (const page of pages) {
         const state = await page.evaluate(() => window.__MYCELIUM_E2E__?.state?.()).catch(() => null)
-        if (state?.logs) console.error(`Browser ${index + 1} final logs:\n${state.logs.slice(-120).join('\n')}`)
+        if (state?.logs) {
+          console.error(`Browser ${index + 1} final contacts: ${JSON.stringify(state.contacts)}`)
+          console.error(`Browser ${index + 1} final logs:\n${state.logs.slice(-120).join('\n')}`)
+        }
       }
     } catch {}
   }
@@ -774,5 +995,6 @@ try {
   await stop(web)
   await stop(relay)
   await stop(discovery)
+  await bootstrapSource?.close().catch(() => {})
   await rm(temp, { recursive: true, force: true })
 }

@@ -131,19 +131,37 @@ test('two browsers establish a direct data channel using encrypted WebSocket sig
       contexts.push(context);
       const page = await context.newPage();
       pages.push(page);
-      await page.addInitScript((url) => {
+      await page.addInitScript((signalEndpoint) => {
         const socketUrls: string[] = [];
-        const NativeWebSocket = window.WebSocket;
-        const TrackedWebSocket = new Proxy(NativeWebSocket, {
-          construct(target, args) {
-            if (String(args[0]).startsWith(url)) socketUrls.push(String(args[0]));
-            return Reflect.construct(target, args);
+        const localSignalOrigin = new URL(signalEndpoint).origin;
+        const SafeWebSocket = new Proxy(window.WebSocket, {
+          construct(target, args, newTarget) {
+            const requestedUrl = new URL(String(args[0]));
+            const hostname = requestedUrl.hostname.replace(/^\[|\]$/g, '');
+            const isLoopback = hostname === 'localhost'
+              || hostname === '127.0.0.1'
+              || hostname === '::1';
+            let socketUrl = args[0];
+
+            if (
+              requestedUrl.protocol === 'wss:'
+              && requestedUrl.hostname === 'discover.unfilter.ing'
+              && requestedUrl.port === '8443'
+            ) {
+              socketUrl = signalEndpoint;
+              socketUrls.push(signalEndpoint);
+            } else if (requestedUrl.origin === localSignalOrigin) {
+              socketUrls.push(signalEndpoint);
+            } else if (!isLoopback) {
+              throw new Error(`Blocked unexpected remote WebSocket endpoint: ${requestedUrl.href}`);
+            }
+
+            return Reflect.construct(target, [socketUrl, ...args.slice(1)], newTarget);
           }
         });
         Object.assign(globalThis, {
-          VITE_SIGNAL_SERVER_URL: url,
           __SIGNAL_WS_CREATIONS__: socketUrls,
-          WebSocket: TrackedWebSocket
+          WebSocket: SafeWebSocket
         });
         const messages: string[] = [];
         Object.assign(globalThis, { __SIGNAL_WS_MESSAGES__: messages });
@@ -225,6 +243,12 @@ test('two browsers establish a direct data channel using encrypted WebSocket sig
     await expect.poll(async () => (await state(pageB))?.connectedPeers.includes(peerA) ?? false, {
       timeout: 45_000
     }).toBe(true);
+
+    const signallingTargets = (await Promise.all(pages.map((page) => page.evaluate(() =>
+      (globalThis as typeof globalThis & { __SIGNAL_WS_CREATIONS__?: string[] }).__SIGNAL_WS_CREATIONS__ ?? []
+    )))).flat();
+    expect(signallingTargets).toContain(signalUrl);
+    expect(signallingTargets.every((target) => target === signalUrl)).toBe(true);
 
     for (const page of pages) {
       const rawSignals = await page.evaluate(() => {

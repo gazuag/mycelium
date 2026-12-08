@@ -1,4 +1,9 @@
-import { deriveFingerprint, importPublicKey, verifySignedString } from '../crypto/identity';
+import {
+  deriveFingerprint,
+  importPublicKey,
+  publicKeysMatchByteForByte,
+  verifySignedString
+} from '../crypto/identity';
 import type { PeerMetadata } from '../types';
 import { isWebPushCapability } from '../services/web-push';
 import { canonicalize, isMyceliumPacket, type MyceliumPacket } from './protocol';
@@ -82,11 +87,18 @@ export async function dispatchAuthenticatedProfileMetadata(
   peerId: string,
   packet: MyceliumPacket | undefined,
   onAuthenticated: (metadata: PeerMetadata) => void | Promise<void>,
-  onRejected?: (failure: string) => void
+  onRejected?: (failure: string) => void,
+  expectedPublicKey?: string
 ): Promise<boolean> {
   const result = await authenticateProfileMetadataWithDiagnostics(peerId, packet);
   if (!result.metadata) {
     onRejected?.(result.failure);
+    return false;
+  }
+  if (expectedPublicKey !== undefined
+    && (typeof result.metadata.publicKey !== 'string'
+      || !publicKeysMatchByteForByte(result.metadata.publicKey, expectedPublicKey))) {
+    onRejected?.('transport-binding-public-key-mismatch');
     return false;
   }
   await onAuthenticated(result.metadata);

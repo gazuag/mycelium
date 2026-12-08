@@ -249,22 +249,50 @@ async function readPeerState(page: Page) {
 }
 
 async function waitForPeerConnection(left: Peer, right: Peer) {
-  const leftState = await readPeerState(left.page);
-  if (!leftState.connectedPeers.includes(right.identityId)) {
-    await left.page.evaluate(async (peerId) => {
+  const [initiator, target] = left.identityId < right.identityId
+    ? [left, right]
+    : [right, left];
+  const [leftProfile, rightProfile] = await Promise.all([
+    left.page.evaluate(async (peerId) => {
+      const api = window.__MYCELIUM_E2E__;
+      if (!api) throw new Error('Development-only Mycelium test API is unavailable');
+      return api.identityProfile(peerId);
+    }, left.identityId),
+    right.page.evaluate(async (peerId) => {
+      const api = window.__MYCELIUM_E2E__;
+      if (!api) throw new Error('Development-only Mycelium test API is unavailable');
+      return api.identityProfile(peerId);
+    }, right.identityId)
+  ]);
+  await Promise.all([
+    left.page.evaluate(async ({ profile, peerId }) => {
+      const api = window.__MYCELIUM_E2E__;
+      if (!api) throw new Error('Development-only Mycelium test API is unavailable');
+      await api.cacheIdentityProfile(profile, peerId);
+    }, { profile: rightProfile, peerId: right.identityId }),
+    right.page.evaluate(async ({ profile, peerId }) => {
+      const api = window.__MYCELIUM_E2E__;
+      if (!api) throw new Error('Development-only Mycelium test API is unavailable');
+      await api.cacheIdentityProfile(profile, peerId);
+    }, { profile: leftProfile, peerId: left.identityId })
+  ]);
+
+  const initiatorState = await readPeerState(initiator.page);
+  if (!initiatorState.connectedPeers.includes(target.identityId)) {
+    await initiator.page.evaluate(async (peerId) => {
       const api = window.__MYCELIUM_E2E__;
       if (!api) throw new Error('Development-only Mycelium test API is unavailable');
       await api.connectPeer(peerId);
-    }, right.identityId);
+    }, target.identityId);
   }
-  await expect.poll(async () => (await readPeerState(left.page)).connectedPeers, {
+  await expect.poll(async () => (await readPeerState(initiator.page)).connectedPeers, {
     timeout: 30_000,
-    message: `${left.label} did not connect to ${right.label}; app logs: ${(await readPeerState(left.page)).logs.slice(-20).join('\n')}`
-  }).toContain(right.identityId);
-  await expect.poll(async () => (await readPeerState(right.page)).connectedPeers, {
+    message: `${initiator.label} did not connect to ${target.label}; app logs: ${(await readPeerState(initiator.page)).logs.slice(-20).join('\n')}`
+  }).toContain(target.identityId);
+  await expect.poll(async () => (await readPeerState(target.page)).connectedPeers, {
     timeout: 15_000,
-    message: `${right.label} did not observe the connection from ${left.label}`
-  }).toContain(left.identityId);
+    message: `${target.label} did not observe the connection from ${initiator.label}`
+  }).toContain(initiator.identityId);
 }
 
 async function waitForAuthenticatedConnection(left: Peer, right: Peer) {
@@ -302,7 +330,37 @@ async function createPeer(
   });
   page.on('pageerror', (error) => diagnostics.pageErrors.push(error.stack ?? error.message));
   await page.addInitScript((signalEndpoint) => {
-    Object.assign(globalThis, { VITE_SIGNAL_SERVER_URL: signalEndpoint });
+    const socketTargets: string[] = [];
+    const localSignalOrigin = new URL(signalEndpoint).origin;
+    const SafeWebSocket = new Proxy(window.WebSocket, {
+      construct(target, args, newTarget) {
+        const requestedUrl = new URL(String(args[0]));
+        const hostname = requestedUrl.hostname.replace(/^\[|\]$/g, '');
+        const isLocalhost = hostname === 'localhost'
+          || hostname === '127.0.0.1'
+          || hostname === '::1';
+        let socketUrl = args[0];
+
+        if (
+          requestedUrl.protocol === 'wss:'
+          && requestedUrl.hostname === 'discover.unfilter.ing'
+          && requestedUrl.port === '8443'
+        ) {
+          socketUrl = signalEndpoint;
+          socketTargets.push(signalEndpoint);
+        } else if (requestedUrl.origin === localSignalOrigin) {
+          socketTargets.push(signalEndpoint);
+        } else if (!isLocalhost) {
+          throw new Error(`Blocked unexpected remote WebSocket endpoint: ${requestedUrl.href}`);
+        }
+
+        return Reflect.construct(target, [socketUrl, ...args.slice(1)], newTarget);
+      }
+    });
+    Object.assign(globalThis, {
+      __LOCAL_SIGNAL_WS_TARGETS__: socketTargets,
+      WebSocket: SafeWebSocket
+    });
   }, endpoint);
   await page.goto('/');
   await page.getByRole('dialog', { name: 'Welcome to Mycelium!' }).waitFor();
@@ -312,6 +370,14 @@ async function createPeer(
     timeout: 20_000,
     message: `${label} did not connect to local signalling; app logs: ${(await readPeerState(page)).logs.slice(-20).join('\n')}; browser errors: ${diagnostics.consoleErrors.join('\n')}; page errors: ${diagnostics.pageErrors.join('\n')}`
   }).toBe('connected');
+  const socketTargets = await page.evaluate(() =>
+    (globalThis as typeof globalThis & { __LOCAL_SIGNAL_WS_TARGETS__?: string[] }).__LOCAL_SIGNAL_WS_TARGETS__ ?? []
+  );
+  expect(socketTargets, `${label} should have constructed a local signalling WebSocket`).not.toHaveLength(0);
+  expect(
+    socketTargets.every((targetUrl) => targetUrl === endpoint),
+    `${label} WebSocket targets must all equal the local signalling endpoint ${endpoint}: ${JSON.stringify(socketTargets)}`
+  ).toBe(true);
   const state = await readPeerState(page);
   expect(state.identityId, `${label} should have a unique identity`).toMatch(/^(?:[a-f\d]{2}:){7}[a-f\d]{2}$/i);
   return { label, context, page, identityId: state.identityId };

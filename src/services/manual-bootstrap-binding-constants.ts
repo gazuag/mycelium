@@ -1,0 +1,1 @@
+export const MAX_MANUAL_BINDING_BYTES = 16 * 1024;

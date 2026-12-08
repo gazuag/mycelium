@@ -8,6 +8,7 @@ import ipaddress
 import json
 import logging
 import os
+import signal
 import tempfile
 import time
 import uuid
@@ -42,7 +43,20 @@ from .protocol import (
     verify_signature,
 )
 from .store import DEFAULT_OBJECT_CACHE_BYTES, PeerStore
-from .transport_binding import BindingCache, BindingError, create_signed_record
+from .transport_binding import (
+    BindingCache,
+    BindingError,
+    create_signed_record,
+    verify_record,
+)
+from .transport_address_policy import (
+    TransportAddressPolicyError,
+    normalize_relay_endpoint,
+    parse_relay_endpoint,
+    relay_endpoint_from_transport_address,
+    validate_transport_address,
+)
+from .bootstrap_sources import fetch_bootstrap_sources, load_namespace_cache
 
 FIND_LIFETIME_SECONDS = 5.0
 FIND_MAX_TTL = 8
@@ -90,7 +104,9 @@ def parse_time(value: Any) -> float | None:
         return None
 
 
-def new_packet(sender: str, recipient: str | None, packet_type: str, payload: dict[str, Any]) -> dict[str, Any]:
+def new_packet(
+    sender: str, recipient: str | None, packet_type: str, payload: dict[str, Any]
+) -> dict[str, Any]:
     return {
         "protocol": "mycelium",
         "version": 1,
@@ -115,8 +131,11 @@ def write_identity(path: Path) -> Identity:
         if path.stat().st_mode & 0o077:
             logging.warning("Identity file permissions are broader than owner-only: %s", path)
         raw = json.loads(path.read_text(encoding="utf-8"))
-        if (not isinstance(raw, dict) or not isinstance(raw.get("public_key"), str)
-                or not isinstance(raw.get("private_key"), str)):
+        if (
+            not isinstance(raw, dict)
+            or not isinstance(raw.get("public_key"), str)
+            or not isinstance(raw.get("private_key"), str)
+        ):
             raise ValueError("identity file has an invalid shape")
         identity = Identity.load(raw["public_key"], raw["private_key"])
         if raw.get("node_id") != identity.node_id:
@@ -165,34 +184,44 @@ def write_encryption_identity(path: Path) -> str:
         if path.is_symlink():
             raise ValueError("encryption identity file must not be a symbolic link")
         raw = json.loads(path.read_text(encoding="utf-8"))
-        if (not isinstance(raw, dict) or not isinstance(raw.get("public_key"), str)
-                or not isinstance(raw.get("private_key"), str)):
+        if (
+            not isinstance(raw, dict)
+            or not isinstance(raw.get("public_key"), str)
+            or not isinstance(raw.get("private_key"), str)
+        ):
             raise ValueError("encryption identity file has an invalid shape")
         private_key = serialization.load_der_private_key(
             base64.b64decode(raw["private_key"], validate=True), password=None
         )
-        if (not isinstance(private_key, ec.EllipticCurvePrivateKey)
-                or not isinstance(private_key.curve, ec.SECP256R1)):
+        if not isinstance(private_key, ec.EllipticCurvePrivateKey) or not isinstance(
+            private_key.curve, ec.SECP256R1
+        ):
             raise ValueError("encryption identity private key must be P-256")
-        public_key = base64.b64encode(private_key.public_key().public_bytes(
-            serialization.Encoding.DER,
-            serialization.PublicFormat.SubjectPublicKeyInfo,
-        )).decode("ascii")
+        public_key = base64.b64encode(
+            private_key.public_key().public_bytes(
+                serialization.Encoding.DER,
+                serialization.PublicFormat.SubjectPublicKeyInfo,
+            )
+        ).decode("ascii")
         if raw["public_key"] != public_key:
             raise ValueError("encryption identity public and private keys do not match")
         path.chmod(0o600)
         return public_key
 
     private_key = ec.generate_private_key(ec.SECP256R1())
-    public_key = base64.b64encode(private_key.public_key().public_bytes(
-        serialization.Encoding.DER,
-        serialization.PublicFormat.SubjectPublicKeyInfo,
-    )).decode("ascii")
-    private_key_text = base64.b64encode(private_key.private_bytes(
-        serialization.Encoding.DER,
-        serialization.PrivateFormat.PKCS8,
-        serialization.NoEncryption(),
-    )).decode("ascii")
+    public_key = base64.b64encode(
+        private_key.public_key().public_bytes(
+            serialization.Encoding.DER,
+            serialization.PublicFormat.SubjectPublicKeyInfo,
+        )
+    ).decode("ascii")
+    private_key_text = base64.b64encode(
+        private_key.private_bytes(
+            serialization.Encoding.DER,
+            serialization.PrivateFormat.PKCS8,
+            serialization.NoEncryption(),
+        )
+    ).decode("ascii")
     encoded = json.dumps(
         {"public_key": public_key, "private_key": private_key_text},
         separators=(",", ":"),
@@ -229,12 +258,14 @@ def create_identity_object(
         "encryption_public_key": encryption_public_key,
         "created_at": utc_now(),
     }
-    binding_signature = identity.sign(json.dumps(
-        {"domain": "mycelium-enc-key-binding-v1", **binding},
-        ensure_ascii=False,
-        separators=(",", ":"),
-        allow_nan=False,
-    ))
+    binding_signature = identity.sign(
+        json.dumps(
+            {"domain": "mycelium-enc-key-binding-v1", **binding},
+            ensure_ascii=False,
+            separators=(",", ":"),
+            allow_nan=False,
+        )
+    )
     immutable = {
         "object_type": "mycelium.identity",
         "author": identity.public_key,
@@ -249,11 +280,15 @@ def create_identity_object(
     }
     object_id = os.urandom(32).hex()
     content_hash = hashlib.sha256(canonicalize_v3(immutable).encode("utf-8")).hexdigest()
-    signature = identity.sign(canonicalize_v3({
-        "domain": "mycelium.object-signature.v3",
-        "object_id": object_id,
-        "content_hash": content_hash,
-    }))
+    signature = identity.sign(
+        canonicalize_v3(
+            {
+                "domain": "mycelium.object-signature.v3",
+                "object_id": object_id,
+                "content_hash": content_hash,
+            }
+        )
+    )
     return {
         **immutable,
         "object_id": object_id,
@@ -264,8 +299,11 @@ def create_identity_object(
 
 
 def validate_identity_object(value: Any) -> bool:
-    if (not isinstance(value, dict) or value.get("object_type") != "mycelium.identity"
-            or not validate_object(value)):
+    if (
+        not isinstance(value, dict)
+        or value.get("object_type") != "mycelium.identity"
+        or not validate_object(value)
+    ):
         return False
     payload = value.get("payload")
     if not isinstance(payload, dict):
@@ -274,21 +312,28 @@ def validate_identity_object(value: Any) -> bool:
     bio = payload.get("bio")
     encryption_public_key = payload.get("encryption_public_key")
     binding = payload.get("encryption_key_binding")
-    if (not isinstance(display_name, str) or not display_name.strip()
-            or not isinstance(bio, str) or not isinstance(encryption_public_key, str)
-            or not isinstance(binding, dict)):
+    if (
+        not isinstance(display_name, str)
+        or not display_name.strip()
+        or not isinstance(bio, str)
+        or not isinstance(encryption_public_key, str)
+        or not isinstance(binding, dict)
+    ):
         return False
-    if (binding.get("signing_public_key") != value.get("author")
-            or binding.get("encryption_public_key") != encryption_public_key
-            or not isinstance(binding.get("created_at"), str)
-            or not isinstance(binding.get("signature"), str)):
+    if (
+        binding.get("signing_public_key") != value.get("author")
+        or binding.get("encryption_public_key") != encryption_public_key
+        or not isinstance(binding.get("created_at"), str)
+        or not isinstance(binding.get("signature"), str)
+    ):
         return False
     try:
         encryption_key = serialization.load_der_public_key(
             base64.b64decode(encryption_public_key, validate=True)
         )
-        if (not isinstance(encryption_key, ec.EllipticCurvePublicKey)
-                or not isinstance(encryption_key.curve, ec.SECP256R1)):
+        if not isinstance(encryption_key, ec.EllipticCurvePublicKey) or not isinstance(
+            encryption_key.curve, ec.SECP256R1
+        ):
             return False
         binding_content = json.dumps(
             {
@@ -367,6 +412,12 @@ class PeerNode:
         libp2p_port: int = 0,
         libp2p_data_dir: Path | None = None,
         libp2p_advertise_ip: str | None = None,
+        bootstrap_endpoints: tuple[str, ...] = (),
+        bootstrap_seed_mirrors: tuple[str, ...] = (),
+        bootstrap_release_key_manifest: dict[str, Any] | None = None,
+        bootstrap_minimum_manifest_sequence: int | None = None,
+        bootstrap_minimum_seed_sequence: int | None = None,
+        libp2p_relay_multiaddr: str | None = None,
     ):
         if max_peers < 1 or max_peers > HARD_MAX_PEERS:
             raise ValueError(f"maximum peer connections must be between 1 and {HARD_MAX_PEERS}")
@@ -381,8 +432,7 @@ class PeerNode:
         self.auto_follow_back = mode == "social" if auto_follow_back is None else auto_follow_back
         self.encryption_public_key = encryption_public_key
         self.identity_object = (
-            self._load_identity_object(encryption_public_key)
-            if encryption_public_key else None
+            self._load_identity_object(encryption_public_key) if encryption_public_key else None
         )
         self.identity_profiles_sent: set[str] = set()
         self.links: dict[str, PeerLink] = {}
@@ -416,13 +466,28 @@ class PeerNode:
         self.libp2p_port = libp2p_port
         self.libp2p_data_dir = libp2p_data_dir or (store.path.parent / "libp2p")
         self.libp2p_advertise_ip = libp2p_advertise_ip
+        self.libp2p_relay_multiaddr = (
+            normalize_relay_endpoint(parse_relay_endpoint(libp2p_relay_multiaddr))
+            if libp2p_relay_multiaddr
+            else None
+        )
         self.libp2p_transport: Any = None
         self.libp2p_peer_id: str | None = None
         self.libp2p_addresses: list[str] = []
+        self.libp2p_local_binding: dict[str, Any] | None = None
         self.libp2p_transport_peers: dict[str, tuple[str, float]] = {}
         self.libp2p_binding_lookup_at: dict[str, float] = {}
         self.libp2p_direct_wait_until: dict[str, float] = {}
+        self.libp2p_relay_retry: dict[str, tuple[int, float]] = {}
         self.libp2p_binding_refresh_task: asyncio.Task[None] | None = None
+        self.bootstrap_endpoints = tuple(bootstrap_endpoints[:16])
+        self.bootstrap_seed_mirrors = tuple(bootstrap_seed_mirrors[:16])
+        self.bootstrap_release_key_manifest = bootstrap_release_key_manifest
+        self.bootstrap_minimum_manifest_sequence = bootstrap_minimum_manifest_sequence
+        self.bootstrap_minimum_seed_sequence = bootstrap_minimum_seed_sequence
+        self.bootstrap_peer_ids: set[str] = set()
+        self.bootstrap_refresh_task: asyncio.Task[None] | None = None
+        self.libp2p_maintenance_task: asyncio.Task[None] | None = None
         self._signalling_lost = asyncio.Event()
         self._signalling_lost.set()
 
@@ -436,19 +501,212 @@ class PeerNode:
             return None
         return peer_id
 
+    def _ensure_local_transport_binding(self) -> dict[str, Any]:
+        if not self.libp2p_peer_id:
+            raise ConnectionError("Local libp2p transport identity is unavailable")
+        addresses = []
+        for address in self.libp2p_addresses:
+            try:
+                validate_transport_address(address, self.libp2p_peer_id, "any")
+            except TransportAddressPolicyError:
+                continue
+            if address not in addresses:
+                addresses.append(address)
+        addresses = addresses[:8]
+        if not addresses:
+            raise ConnectionError("Local libp2p transport has no valid signed address lease")
+
+        stored = self.store.get_setting("libp2p_local_binding")
+        if stored:
+            try:
+                record = json.loads(stored)
+                verified = verify_record(
+                    record,
+                    namespace="mycelium:mainnet",
+                    fingerprint=self.identity.node_id,
+                    address_policy="any",
+                )
+                binding = record["binding"]
+                cached_addresses = [lease["address"] for lease in binding["address_leases"]]
+                revision_floor = max(
+                    int(self.store.get_setting("libp2p_binding_revision") or -1),
+                    int(self.store.get_setting("libp2p_local_binding_revision") or -1),
+                )
+                if (
+                    not verified["revoked"]
+                    and binding["peer_id"] == self.libp2p_peer_id
+                    and binding["revision"] >= revision_floor
+                    and cached_addresses == addresses
+                ):
+                    self.libp2p_local_binding = record
+                    return record
+            except (
+                BindingError,
+                KeyError,
+                TypeError,
+                ValueError,
+                json.JSONDecodeError,
+            ):
+                pass
+
+        revisions = []
+        for setting_name in (
+            "libp2p_binding_revision",
+            "libp2p_local_binding_revision",
+        ):
+            value = self.store.get_setting(setting_name)
+            try:
+                revisions.append(int(value) if value is not None else -1)
+            except ValueError:
+                revisions.append(-1)
+        revision = max(revisions, default=-1) + 1
+        record = create_signed_record(
+            self.identity,
+            namespace="mycelium:mainnet",
+            peer_id=self.libp2p_peer_id,
+            addresses=addresses,
+            revision=revision,
+        )
+        serialized = json.dumps(record, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+        self.store.set_setting("libp2p_local_binding", serialized)
+        self.store.set_setting("libp2p_local_binding_revision", str(revision))
+        self.store.set_setting("libp2p_binding_revision", str(revision))
+        self.libp2p_local_binding = record
+        return record
+
+    def _get_local_transport_binding(self) -> dict[str, Any] | None:
+        if self.libp2p_local_binding is not None:
+            try:
+                verify_record(
+                    self.libp2p_local_binding,
+                    namespace="mycelium:mainnet",
+                    fingerprint=self.identity.node_id,
+                    address_policy="any",
+                )
+                return self.libp2p_local_binding
+            except (BindingError, ValueError):
+                self.libp2p_local_binding = None
+        try:
+            return self._ensure_local_transport_binding()
+        except (ConnectionError, BindingError, ValueError):
+            return None
+
+    def _verify_libp2p_remote_binding(
+        self,
+        transport_peer_id: str,
+        record: dict[str, Any],
+        expected_fingerprint: str | None,
+    ) -> str:
+        if not isinstance(record, dict) or not isinstance(record.get("binding"), dict):
+            raise BindingError("INVALID_RECORD", "Peer-session binding is malformed")
+        binding = record["binding"]
+        fingerprint = binding.get("mycelium_fingerprint")
+        if not isinstance(fingerprint, str):
+            raise BindingError(
+                "INVALID_FINGERPRINT",
+                "Peer-session binding has no Mycelium fingerprint",
+            )
+        if expected_fingerprint is not None and fingerprint != expected_fingerprint:
+            raise BindingError(
+                "FINGERPRINT_MISMATCH",
+                "Peer-session binding does not match the known Mycelium identity",
+            )
+        verified = verify_record(
+            record,
+            namespace="mycelium:mainnet",
+            fingerprint=fingerprint,
+            address_policy="any",
+        )
+        if verified["revoked"]:
+            raise BindingError("REVOKED_BINDING", "Peer-session binding has been revoked")
+        if binding.get("peer_id") != transport_peer_id:
+            raise BindingError(
+                "PEER_ID_MISMATCH",
+                "Peer-session binding does not match the authenticated transport Peer ID",
+            )
+        if fingerprint == self.identity.node_id:
+            raise BindingError(
+                "SELF_CONNECTION",
+                "Peer-session binding resolves to the local Mycelium identity",
+            )
+
+        known_fingerprint = self._resolve_libp2p_peer(transport_peer_id)
+        if known_fingerprint is not None and known_fingerprint != fingerprint:
+            raise BindingError(
+                "PEER_ID_EQUIVOCATION",
+                "Transport Peer ID is already bound to another Mycelium identity",
+            )
+        historical_fingerprints = self.store.get_transport_binding_fingerprints_for_peer(
+            "mycelium:mainnet", transport_peer_id
+        )
+        if historical_fingerprints and fingerprint not in historical_fingerprints:
+            raise BindingError(
+                "PEER_ID_EQUIVOCATION",
+                "Transport Peer ID has a different persistent identity binding",
+            )
+
+        cache_key = ("mycelium:mainnet", fingerprint)
+        cache = self.transport_binding_caches.get(cache_key)
+        if cache is None:
+            cache = BindingCache("mycelium:mainnet", fingerprint, self.store)
+            self.transport_binding_caches[cache_key] = cache
+        revision = binding["revision"]
+        highest = cache._revisions.get(transport_peer_id, -1)
+        if revision < highest:
+            raise BindingError(
+                "STALE_REVISION",
+                "Peer-session binding is older than the cached revision",
+            )
+        if revision == highest:
+            previous = cache._last_records.get(transport_peer_id)
+            if previous != record:
+                raise BindingError(
+                    "REVISION_EQUIVOCATION",
+                    "Peer-session binding conflicts at the cached revision",
+                )
+        else:
+            cache.apply([record])
+
+        expiry_values = [parse_time(binding.get("expires_at"))]
+        expiry_values.extend(
+            parse_time(lease.get("expires_at"))
+            for lease in binding.get("address_leases", [])
+            if isinstance(lease, dict)
+        )
+        expiry_values = [value for value in expiry_values if value is not None]
+        if not expiry_values:
+            raise BindingError(
+                "EXPIRED_OR_INVALID_LIFETIME",
+                "Peer-session binding has no active expiry",
+            )
+        self.libp2p_transport_peers[transport_peer_id] = (
+            fingerprint,
+            min(expiry_values),
+        )
+        return fingerprint
+
     def _register_libp2p_link(self, peer_id: str, link: Any) -> None:
         if link.closed:
             return
         existing = self.links.get(peer_id)
         if existing is not None and existing.is_open:
-            asyncio.create_task(link.close())
-            return
-        if existing is not None:
-            asyncio.create_task(existing.close())
+            same_libp2p_transport = (
+                getattr(existing, "transport", None) is self.libp2p_transport
+                and getattr(link, "transport", None) is self.libp2p_transport
+            )
+            if not same_libp2p_transport:
+                asyncio.create_task(link.close())
+                return
         link.node = self
         link.open_handled = True
         self.libp2p_direct_wait_until.pop(peer_id, None)
+        self.libp2p_relay_retry.pop(peer_id, None)
+        # Install the new authenticated link before closing the old one. Its
+        # deferred cleanup checks link identity and therefore cannot erase this
+        # replacement's state.
         self.links[peer_id] = link
+        if existing is not None:
+            asyncio.create_task(existing.close())
         asyncio.create_task(self.on_link_open(peer_id))
 
     def _handle_libp2p_message(self, peer_id: str, raw: str, link: Any) -> None:
@@ -466,13 +724,89 @@ class PeerNode:
             on_link=self._register_libp2p_link,
             on_message=self._handle_libp2p_message,
             resolve_peer=self._resolve_libp2p_peer,
+            get_local_binding=self._get_local_transport_binding,
+            verify_remote_binding=self._verify_libp2p_remote_binding,
             advertise_ip=self.libp2p_advertise_ip,
+            relay_multiaddr=self.libp2p_relay_multiaddr,
         )
         peer_id, addresses = await transport.start()
         self.libp2p_transport = transport
         self.libp2p_peer_id = peer_id
         self.libp2p_addresses = addresses
-        logging.info("Started optional libp2p WebRTC Direct transport peer=%s addresses=%s", peer_id, addresses)
+        self._ensure_local_transport_binding()
+        logging.info(
+            "Started optional libp2p WebRTC Direct transport peer=%s addresses=%s",
+            peer_id,
+            addresses,
+        )
+
+    def _load_bootstrap_cache(self) -> list[dict[str, Any]]:
+        records = load_namespace_cache(self.store, "mycelium:mainnet")
+        for key in list(self.transport_binding_caches):
+            if key[0] == "mycelium:mainnet":
+                self.transport_binding_caches.pop(key, None)
+        fingerprints = {
+            record["binding"]["mycelium_fingerprint"]
+            for record in records
+            if isinstance(record, dict) and isinstance(record.get("binding"), dict)
+        }
+        for fingerprint in fingerprints:
+            self.transport_binding_caches[("mycelium:mainnet", fingerprint)] = BindingCache(
+                "mycelium:mainnet", fingerprint, self.store
+            )
+        self.bootstrap_peer_ids = {
+            record["binding"]["mycelium_fingerprint"]
+            for record in records
+            if isinstance(record, dict)
+            and isinstance(record.get("binding"), dict)
+            and record["binding"].get("mycelium_fingerprint") != self.identity.node_id
+        }
+        valid_fingerprints = {
+            record["binding"]["mycelium_fingerprint"]
+            for record in records
+            if isinstance(record, dict) and isinstance(record.get("binding"), dict)
+        }
+        for transport_id, (bound_peer, _) in list(self.libp2p_transport_peers.items()):
+            if bound_peer not in valid_fingerprints:
+                self.libp2p_transport_peers.pop(transport_id, None)
+        return records
+
+    async def _refresh_bootstrap_records(self) -> None:
+        if not self.libp2p_transport:
+            return
+        result = await fetch_bootstrap_sources(
+            namespace="mycelium:mainnet",
+            store=self.store,
+            endpoints=self.bootstrap_endpoints,
+            seed_mirrors=self.bootstrap_seed_mirrors,
+            release_key_manifest=self.bootstrap_release_key_manifest,
+            minimum_release_manifest_sequence=self.bootstrap_minimum_manifest_sequence,
+            minimum_seed_sequence=self.bootstrap_minimum_seed_sequence,
+        )
+        self._load_bootstrap_cache()
+        if result["source_failures"] or result["seed_failures"]:
+            logging.warning(
+                "Bootstrap refresh completed with source failures=%d seed failures=%d",
+                len(result["source_failures"]),
+                len(result["seed_failures"]),
+            )
+        logging.info(
+            "Bootstrap records: fetched=%d seed=%d cached=%d dial candidates=%d",
+            len(result["fetched"]),
+            len(result["seed"]),
+            len(result["cached"]),
+            len(self.bootstrap_peer_ids),
+        )
+
+    async def _bootstrap_refresh_loop(self) -> None:
+        while not self.stopping:
+            try:
+                await self._refresh_bootstrap_records()
+            except asyncio.CancelledError:
+                raise
+            except Exception as error:
+                logging.warning("Bootstrap source refresh failed: %s", error)
+            await asyncio.sleep(15 * 60)
 
     async def _publish_libp2p_binding(self) -> None:
         if not self.libp2p_transport or not self.libp2p_peer_id:
@@ -481,54 +815,76 @@ class PeerNode:
             raise ConnectionError("Discovery signalling is unavailable")
         public_addresses = []
         for address in self.libp2p_addresses:
-            if "/webrtc-direct/" not in address or not address.endswith("/p2p/" + self.libp2p_peer_id):
+            if "/webrtc-direct/" not in address or not address.endswith(
+                "/p2p/" + self.libp2p_peer_id
+            ):
                 continue
-            parts = address.split("/")
             try:
-                if len(parts) > 2 and parts[1] == "ip4":
-                    ip = ipaddress.ip_address(parts[2])
-                elif len(parts) > 2 and parts[1] == "ip6":
-                    ip = ipaddress.ip_address(parts[2])
-                else:
-                    continue
-            except ValueError:
+                parsed = validate_transport_address(address, self.libp2p_peer_id, "public")
+            except TransportAddressPolicyError:
                 continue
-            if ip.is_global:
+            if parsed.type == "webrtc-direct":
                 public_addresses.append(address)
         if not public_addresses:
             logging.info("No public WebRTC Direct address to publish; libp2p remains local-only")
             return
         namespace = "mycelium:mainnet"
-        current_records = await self.get_transport_bindings(namespace, fingerprint=self.identity.node_id)
-        previous_revision = max((
-            record["binding"]["revision"] for record in current_records
-            if record["binding"].get("peer_id") == self.libp2p_peer_id
-        ), default=-1)
+        current_records = await self.get_transport_bindings(
+            namespace, fingerprint=self.identity.node_id
+        )
+        previous_revision = max(
+            (
+                record["binding"]["revision"]
+                for record in current_records
+                if record["binding"].get("peer_id") == self.libp2p_peer_id
+            ),
+            default=-1,
+        )
+        local_record = self._ensure_local_transport_binding()
+        local_revision = local_record["binding"]["revision"]
         stored_revision = self.store.get_setting("libp2p_binding_revision")
         try:
             stored_revision_value = int(stored_revision) if stored_revision is not None else -1
         except ValueError:
             stored_revision_value = -1
-        revision = max(previous_revision, stored_revision_value) + 1
+        revision = max(previous_revision, stored_revision_value, local_revision) + 1
         record = create_signed_record(
-            self.identity, namespace=namespace, peer_id=self.libp2p_peer_id,
-            addresses=public_addresses[:8], revision=revision,
+            self.identity,
+            namespace=namespace,
+            peer_id=self.libp2p_peer_id,
+            addresses=public_addresses[:8],
+            revision=revision,
         )
+        self.libp2p_local_binding = record
+        serialized = json.dumps(record, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+        self.store.set_setting("libp2p_local_binding", serialized)
+        self.store.set_setting("libp2p_local_binding_revision", str(revision))
         request_id = str(uuid.uuid4())
         future: asyncio.Future[int] = asyncio.get_running_loop().create_future()
         self._transport_binding_publish_requests[request_id] = future
         try:
-            await self.signalling.send(json.dumps({
-                "type": "TRANSPORT_BINDING_PUBLISH",
-                "request_id": request_id,
-                "namespace": namespace,
-                "record": record,
-            }, separators=(",", ":")))
+            await self.signalling.send(
+                json.dumps(
+                    {
+                        "type": "TRANSPORT_BINDING_PUBLISH",
+                        "request_id": request_id,
+                        "namespace": namespace,
+                        "record": record,
+                    },
+                    separators=(",", ":"),
+                )
+            )
             published_revision = await asyncio.wait_for(future, timeout=15)
             if published_revision != revision:
-                raise ValueError("Discovery server returned an unexpected transport-binding revision")
+                raise ValueError(
+                    "Discovery server returned an unexpected transport-binding revision"
+                )
             self.store.set_setting("libp2p_binding_revision", str(revision))
-            logging.info("Published signed libp2p transport binding revision=%d peer=%s", revision, self.libp2p_peer_id)
+            logging.info(
+                "Published signed libp2p transport binding revision=%d peer=%s",
+                revision,
+                self.libp2p_peer_id,
+            )
         finally:
             self._transport_binding_publish_requests.pop(request_id, None)
 
@@ -551,10 +907,13 @@ class PeerNode:
                 pass
 
     async def _load_libp2p_addresses(self, peer_id: str) -> list[tuple[str, str]]:
-        if not self.libp2p_transport or self.signalling is None:
+        if not self.libp2p_transport:
             return []
         now = time.monotonic()
-        if now - self.libp2p_binding_lookup_at.get(peer_id, 0) >= 60:
+        if (
+            self.signalling is not None
+            and now - self.libp2p_binding_lookup_at.get(peer_id, 0) >= 60
+        ):
             await self.get_transport_bindings("mycelium:mainnet", fingerprint=peer_id)
             self.libp2p_binding_lookup_at[peer_id] = now
             for transport_id, (bound_peer, _) in list(self.libp2p_transport_peers.items()):
@@ -562,8 +921,10 @@ class PeerNode:
                     self.libp2p_transport_peers.pop(transport_id, None)
         cache = self.transport_binding_caches.get(("mycelium:mainnet", peer_id))
         if cache is None:
-            return []
-        addresses: list[tuple[str, str]] = []
+            cache = BindingCache("mycelium:mainnet", peer_id, self.store)
+            self.transport_binding_caches[("mycelium:mainnet", peer_id)] = cache
+        direct_addresses: list[tuple[str, str]] = []
+        relay_addresses: list[tuple[str, str]] = []
         for record in cache.records:
             binding = record["binding"]
             transport_peer_id = binding["peer_id"]
@@ -574,27 +935,47 @@ class PeerNode:
                 continue
             leases = binding.get("address_leases", [])
             lease_expiries = [
-                parsed for lease in leases if isinstance(lease, dict)
+                parsed
+                for lease in leases
+                if isinstance(lease, dict)
                 if (parsed := parse_time(lease.get("expires_at"))) is not None
             ]
             if lease_expiries:
                 self.libp2p_transport_peers[transport_peer_id] = (
-                    peer_id, min(binding_expiry, *lease_expiries)
+                    peer_id,
+                    min(binding_expiry, *lease_expiries),
                 )
             for lease in leases:
                 address = lease.get("address") if isinstance(lease, dict) else None
-                lease_expiry = parse_time(lease.get("expires_at")) if isinstance(lease, dict) else None
-                if (isinstance(address, str) and "/webrtc-direct/" in address
-                        and address.endswith("/p2p/" + transport_peer_id)
-                        and binding_expiry is not None and lease_expiry is not None):
-                    parts = address.split("/")
+                lease_expiry = (
+                    parse_time(lease.get("expires_at")) if isinstance(lease, dict) else None
+                )
+                if (
+                    not isinstance(address, str)
+                    or lease_expiry is None
+                    or binding_expiry <= time.time()
+                ):
+                    continue
+                if lease_expiry <= time.time() or not address.endswith("/p2p/" + transport_peer_id):
+                    continue
+                try:
+                    parsed = validate_transport_address(address, transport_peer_id, "any")
+                except TransportAddressPolicyError:
+                    continue
+                if parsed.type == "webrtc-direct":
                     try:
-                        public_ip = ipaddress.ip_address(parts[2]) if len(parts) > 2 and parts[1] == "ip4" else None
-                    except ValueError:
-                        public_ip = None
-                    if public_ip is not None and public_ip.version == 4 and public_ip.is_global:
-                        addresses.append((transport_peer_id, address))
-        return addresses
+                        validate_transport_address(address, transport_peer_id, "public")
+                    except TransportAddressPolicyError:
+                        continue
+                    direct_addresses.append((transport_peer_id, address))
+                elif (
+                    parsed.type == "relay-webrtc"
+                    and self.libp2p_relay_multiaddr is not None
+                    and relay_endpoint_from_transport_address(parsed) == self.libp2p_relay_multiaddr
+                ):
+                    relay_addresses.append((transport_peer_id, address))
+        # Prefer direct WebRTC. The configured relay is a fallback only.
+        return direct_addresses + relay_addresses
 
     async def _try_libp2p_connection(self, peer_id: str) -> bool | None:
         addresses = await self._load_libp2p_addresses(peer_id)
@@ -604,33 +985,54 @@ class PeerNode:
             cache = self.transport_binding_caches.get(("mycelium:mainnet", peer_id))
             if cache is None or not cache.records:
                 self.libp2p_direct_wait_until.pop(peer_id, None)
+                self.libp2p_relay_retry.pop(peer_id, None)
                 return False
-            wait_until = self.libp2p_direct_wait_until.setdefault(
-                peer_id, time.monotonic() + 20
-            )
+            wait_until = self.libp2p_direct_wait_until.setdefault(peer_id, time.monotonic() + 20)
             if time.monotonic() < wait_until:
                 return None
             self.libp2p_direct_wait_until.pop(peer_id, None)
             return False
         if self.libp2p_peer_id is None:
             return False
-        if all(self.libp2p_peer_id >= transport_peer_id for transport_peer_id, _ in addresses):
-            wait_until = self.libp2p_direct_wait_until.setdefault(
-                peer_id, time.monotonic() + 20
-            )
+        eligible = [
+            (transport_peer_id, address)
+            for transport_peer_id, address in addresses
+            if self.libp2p_peer_id < transport_peer_id
+        ]
+        if not eligible:
+            wait_until = self.libp2p_direct_wait_until.setdefault(peer_id, time.monotonic() + 20)
             if time.monotonic() < wait_until:
                 return None
             self.libp2p_direct_wait_until.pop(peer_id, None)
             return False
-        for transport_peer_id, address in addresses:
-            if self.libp2p_peer_id >= transport_peer_id:
-                continue
+        self.libp2p_direct_wait_until.pop(peer_id, None)
+        for transport_peer_id, address in eligible:
+            is_relay = "/p2p-circuit/" in address
+            if is_relay:
+                retry_state = self.libp2p_relay_retry.get(peer_id)
+                if retry_state is not None and time.monotonic() < retry_state[1]:
+                    continue
             try:
                 await self.libp2p_transport.dial(transport_peer_id, address, peer_id)
-                logging.info("Opened libp2p WebRTC Direct session with Mycelium peer %s", peer_id)
+                self.libp2p_relay_retry.pop(peer_id, None)
+                route = "relay-assisted WebRTC" if is_relay else "WebRTC Direct"
+                logging.info("Opened libp2p %s session with Mycelium peer %s", route, peer_id)
                 return True
             except Exception as error:
-                logging.info("libp2p direct dial to %s failed; retaining WebRTC fallback: %s", peer_id, error)
+                route = "relay-assisted" if is_relay else "direct"
+                if is_relay:
+                    failures = self.libp2p_relay_retry.get(peer_id, (0, 0.0))[0] + 1
+                    delay = min(300, 2 ** min(failures, 9))
+                    self.libp2p_relay_retry[peer_id] = (
+                        failures,
+                        time.monotonic() + delay,
+                    )
+                logging.info(
+                    "libp2p %s dial to %s failed; retaining WebRTC fallback: %s",
+                    route,
+                    peer_id,
+                    error,
+                )
         return False
 
     async def get_transport_bindings(
@@ -642,7 +1044,9 @@ class PeerNode:
     ) -> list[dict[str, Any]]:
         """Explicitly fetch, verify, and cache bindings; this never dials peers."""
         if self.signalling is None:
-            raise ConnectionError("Transport-binding lookup requires an active signalling connection")
+            raise ConnectionError(
+                "Transport-binding lookup requires an active signalling connection"
+            )
         requested_fingerprint = fingerprint if fingerprint is not None else self.identity.node_id
         cache_key = (namespace, requested_fingerprint)
         cache = self.transport_binding_caches.get(cache_key)
@@ -653,12 +1057,17 @@ class PeerNode:
         future: asyncio.Future[list[dict[str, Any]]] = asyncio.get_running_loop().create_future()
         self._transport_binding_requests[request_id] = (cache_key, future)
         try:
-            await self.signalling.send(json.dumps({
-                "type": "TRANSPORT_BINDING_GET",
-                "request_id": request_id,
-                "namespace": namespace,
-                "fingerprint": requested_fingerprint,
-            }, separators=(",", ":")))
+            await self.signalling.send(
+                json.dumps(
+                    {
+                        "type": "TRANSPORT_BINDING_GET",
+                        "request_id": request_id,
+                        "namespace": namespace,
+                        "fingerprint": requested_fingerprint,
+                    },
+                    separators=(",", ":"),
+                )
+            )
             return await asyncio.wait_for(future, timeout)
         finally:
             self._transport_binding_requests.pop(request_id, None)
@@ -666,7 +1075,11 @@ class PeerNode:
     def _load_display_name(self, configured: str | None) -> str:
         value = configured if configured is not None else self.store.get_setting("display_name")
         value = value if value is not None else DEFAULT_DISPLAY_NAME
-        if not isinstance(value, str) or not value.strip() or len(value.strip()) > MAX_DISPLAY_NAME_LENGTH:
+        if (
+            not isinstance(value, str)
+            or not value.strip()
+            or len(value.strip()) > MAX_DISPLAY_NAME_LENGTH
+        ):
             raise ValueError(f"display name must contain 1 to {MAX_DISPLAY_NAME_LENGTH} characters")
         value = value.strip()
         self.store.set_setting("display_name", value)
@@ -682,16 +1095,21 @@ class PeerNode:
         return value
 
     def _load_identity_object(self, encryption_public_key: str) -> dict[str, Any]:
-        cached, _ = self.store.query_objects({
-            "object_type": "mycelium.identity",
-            "author": self.identity.public_key,
-            "order": "created_at_desc",
-        }, limit=1)
+        cached, _ = self.store.query_objects(
+            {
+                "object_type": "mycelium.identity",
+                "author": self.identity.public_key,
+                "order": "created_at_desc",
+            },
+            limit=1,
+        )
         if cached and validate_identity_object(cached[0]):
             payload = cached[0]["payload"]
-            if (payload["display_name"] == self.display_name
-                    and payload["bio"] == self.bio
-                    and payload["encryption_public_key"] == encryption_public_key):
+            if (
+                payload["display_name"] == self.display_name
+                and payload["bio"] == self.bio
+                and payload["encryption_public_key"] == encryption_public_key
+            ):
                 return cached[0]
 
         profile = create_identity_object(
@@ -703,6 +1121,30 @@ class PeerNode:
         if not validate_identity_object(profile) or not self.store.put_object(profile):
             raise ValueError("could not create and persist the signed identity object")
         return profile
+
+    async def _publish_identity_object_to_discovery(self) -> None:
+        if not self.identity_object or self.signalling is None:
+            return
+        packet = sign_packet(
+            self.identity,
+            new_packet(
+                self.identity.node_id,
+                "discovery-server",
+                "DISCOVERY_PUBLISH",
+                {"object": self.identity_object},
+            ),
+        )
+        try:
+            await self.signalling.send(
+                json.dumps(packet, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+            )
+        except Exception as error:
+            logging.warning("Could not publish signed identity profile to discovery: %s", error)
+            return
+        logging.info(
+            "Published signed identity profile %s to discovery",
+            self.identity_object["object_id"],
+        )
 
     async def _send_identity_object(self, peer_id: str) -> None:
         if not self.identity_object or peer_id in self.identity_profiles_sent:
@@ -717,7 +1159,8 @@ class PeerNode:
 
     def connected_peers(self) -> list[str]:
         return [
-            peer_id for peer_id, link in self.links.items()
+            peer_id
+            for peer_id, link in self.links.items()
             if link.is_open and peer_id in self.authenticated
         ]
 
@@ -813,7 +1256,21 @@ class PeerNode:
                     ", ".join(self._packet_shape_errors(packet)),
                 )
             return
-        if packet["sender"] != peer_id or packet["recipient"] not in (None, self.identity.node_id):
+        expected_sender_keys = {peer_id}
+        authenticated_public_key = self.remote_keys.get(peer_id)
+        if authenticated_public_key:
+            expected_sender_keys.add(authenticated_public_key)
+        if packet["type"] in ("PROFILE_UPDATE", "PROFILE_RESPONSE"):
+            profile_payload = packet["payload"].get("profile", packet["payload"].get("metadata"))
+            profile_public_key = (
+                profile_payload.get("publicKey") if isinstance(profile_payload, dict) else None
+            )
+            if isinstance(profile_public_key, str):
+                expected_sender_keys.add(profile_public_key)
+        if packet["sender"] not in expected_sender_keys or packet["recipient"] not in (
+            None,
+            self.identity.node_id,
+        ):
             logging.warning(
                 "Dropping packet with mismatched sender or recipient from %s: "
                 "type=%s id=%s sender=%r expected_sender=%r recipient=%r "
@@ -835,8 +1292,11 @@ class PeerNode:
             await self._send_identity_object(peer_id)
             profile = packet["payload"].get("profile", packet["payload"].get("metadata"))
             following = profile.get("following") if isinstance(profile, dict) else None
-            if (self.auto_follow_back and isinstance(following, bool)
-                    and self.store.set_following(peer_id, following)):
+            if (
+                self.auto_follow_back
+                and isinstance(following, bool)
+                and self.store.set_following(peer_id, following)
+            ):
                 await self._send_profile(peer_id, "PROFILE_UPDATE")
         elif peer_id not in self.authenticated:
             logging.debug("Ignoring pre-authentication packet %s from %s", packet["type"], peer_id)
@@ -849,10 +1309,14 @@ class PeerNode:
         if packet_type == "PROFILE_REQUEST":
             await self._send_profile(peer_id, "PROFILE_RESPONSE")
         elif packet_type == "PING":
-            await self.send_packet(peer_id, "PONG", {
-                "pingId": packet["payload"].get("pingId", packet["id"]),
-                "sentAt": packet["payload"].get("sentAt", packet["timestamp"]),
-            })
+            await self.send_packet(
+                peer_id,
+                "PONG",
+                {
+                    "pingId": packet["payload"].get("pingId", packet["id"]),
+                    "sentAt": packet["payload"].get("sentAt", packet["timestamp"]),
+                },
+            )
         elif packet_type == "PONG":
             link = self.links.get(peer_id)
             if link:
@@ -875,7 +1339,10 @@ class PeerNode:
         elif packet_type == "OBJECT_BATCH":
             objects = packet["payload"].get("objects")
             if not isinstance(objects, list) or len(objects) > 50:
-                logging.warning("Rejected OBJECT_BATCH from %s: objects must be an array of at most 50", peer_id)
+                logging.warning(
+                    "Rejected OBJECT_BATCH from %s: objects must be an array of at most 50",
+                    peer_id,
+                )
                 return
             state = self.feed_syncs.get(peer_id)
             received = stored = rejected = duplicates = 0
@@ -914,32 +1381,41 @@ class PeerNode:
         limit = payload.get("limit")
         cursor = payload.get("after")
         if (
-            (request_id is not None and (
-                not isinstance(request_id, str) or not request_id or len(request_id) > 128
-            ))
-            or (limit is not None and (
-                not is_safe_integer(limit) or limit < 1 or limit > 200
-            ))
-            or (cursor is not None and (
-                not isinstance(cursor, dict)
-                or not isinstance(cursor.get("created_at"), str)
-                or parse_time(cursor["created_at"]) is None
-                or not isinstance(cursor.get("object_id"), str)
-                or (cursor["object_id"] and not HEX_SHA256.fullmatch(cursor["object_id"]))
-            ))
+            (
+                request_id is not None
+                and (not isinstance(request_id, str) or not request_id or len(request_id) > 128)
+            )
+            or (limit is not None and (not is_safe_integer(limit) or limit < 1 or limit > 200))
+            or (
+                cursor is not None
+                and (
+                    not isinstance(cursor, dict)
+                    or not isinstance(cursor.get("created_at"), str)
+                    or parse_time(cursor["created_at"]) is None
+                    or not isinstance(cursor.get("object_id"), str)
+                    or (cursor["object_id"] and not HEX_SHA256.fullmatch(cursor["object_id"]))
+                )
+            )
         ):
-            logging.warning("Rejected POST_REQUEST from %s: malformed cursor, limit, or request ID", peer_id)
+            logging.warning(
+                "Rejected POST_REQUEST from %s: malformed cursor, limit, or request ID",
+                peer_id,
+            )
             return
         # The bot is a relay/cache identity and has no authored feed objects.
         logging.info("Responding to POST_REQUEST from %s: objects=0", peer_id)
-        await self.send_packet(peer_id, "OBJECT_BATCH", {
-            "objects": [],
-            "page": {
-                "request_id": request_id,
-                "next_cursor": cursor,
-                "has_more": False,
+        await self.send_packet(
+            peer_id,
+            "OBJECT_BATCH",
+            {
+                "objects": [],
+                "page": {
+                    "request_id": request_id,
+                    "next_cursor": cursor,
+                    "has_more": False,
+                },
             },
-        })
+        )
 
     def _verify_packet_if_signed(self, peer_id: str, packet: dict[str, Any]) -> bool:
         signature = packet["signature"]
@@ -947,9 +1423,10 @@ class PeerNode:
             return True
         public_key = self.remote_keys.get(peer_id)
         try:
-            return bool(public_key and verify_signature(
-                public_key, canonicalize(packet_unsigned(packet)), signature
-            ))
+            return bool(
+                public_key
+                and verify_signature(public_key, canonicalize(packet_unsigned(packet)), signature)
+            )
         except (TypeError, ValueError, RecursionError, UnicodeError):
             return False
 
@@ -959,12 +1436,18 @@ class PeerNode:
             return ["top-level"]
         checks = (
             ("protocol", packet.get("protocol") == "mycelium"),
-            ("version", type(packet.get("version")) is int and packet.get("version") == 1),
+            (
+                "version",
+                type(packet.get("version")) is int and packet.get("version") == 1,
+            ),
             ("id", isinstance(packet.get("id"), str)),
             ("type", isinstance(packet.get("type"), str)),
             ("timestamp", isinstance(packet.get("timestamp"), str)),
             ("sender", isinstance(packet.get("sender"), str)),
-            ("recipient", packet.get("recipient") is None or isinstance(packet.get("recipient"), str)),
+            (
+                "recipient",
+                packet.get("recipient") is None or isinstance(packet.get("recipient"), str),
+            ),
             ("payload", isinstance(packet.get("payload"), dict)),
             ("signature", isinstance(packet.get("signature"), str)),
         )
@@ -972,9 +1455,8 @@ class PeerNode:
         return errors or ["unknown"]
 
     def _authenticate_profile(self, peer_id: str, packet: dict[str, Any]) -> bool:
-        if (packet.get("sender") != peer_id
-                or packet.get("type") not in ("PROFILE_UPDATE", "PROFILE_RESPONSE")):
-            logging.warning("Rejected profile from %s: sender or packet type mismatch", peer_id)
+        if packet.get("type") not in ("PROFILE_UPDATE", "PROFILE_RESPONSE"):
+            logging.warning("Rejected profile from %s: packet type mismatch", peer_id)
             return False
         payload = packet["payload"]
         metadata = payload.get("profile", payload.get("metadata"))
@@ -986,6 +1468,12 @@ class PeerNode:
             logging.warning("Rejected profile from %s: invalid profile sequence", peer_id)
             return False
         public_key = metadata["publicKey"]
+        if packet.get("sender") not in (peer_id, public_key):
+            logging.warning(
+                "Rejected profile from %s: sender does not match the authenticated identity",
+                peer_id,
+            )
+            return False
         try:
             key_fingerprint = fingerprint(public_key)
         except (TypeError, ValueError):
@@ -1040,12 +1528,16 @@ class PeerNode:
             state.cursor["object_id"] or "start",
         )
         try:
-            await self.send_packet(peer_id, "POST_REQUEST", {
-                "since": None,
-                "after": state.cursor,
-                "limit": FEED_SYNC_PAGE_SIZE,
-                "requestId": state.request_id,
-            })
+            await self.send_packet(
+                peer_id,
+                "POST_REQUEST",
+                {
+                    "since": None,
+                    "after": state.cursor,
+                    "limit": FEED_SYNC_PAGE_SIZE,
+                    "requestId": state.request_id,
+                },
+            )
         except (ConnectionError, ValueError) as error:
             self._finish_feed_sync(peer_id, state)
             logging.warning("Feed sync request to %s failed: %s", peer_id, error)
@@ -1150,6 +1642,9 @@ class PeerNode:
         state.timer = None
 
     async def on_link_open(self, peer_id: str) -> None:
+        link = self.links.get(peer_id)
+        if link is None or not link.is_open:
+            return
         previous_sync = self.feed_syncs.pop(peer_id, None)
         if previous_sync:
             self._cancel_feed_sync_timer(previous_sync)
@@ -1157,19 +1652,33 @@ class PeerNode:
         self.identity_profiles_sent.discard(peer_id)
         self.authenticated.discard(peer_id)
         self.remote_keys.pop(peer_id, None)
-        await self.send_packet(peer_id, "HELLO", {
-            "nodeId": self.identity.node_id,
-            "nickname": "bootstrap-peer",
-            "softwareVersion": "mycelium-python-peer/0.1",
-            "protocolVersion": 1,
-            "capabilities": ["profiles", "posts", "relay-v1"],
-        })
-        await self.send_packet(peer_id, "PROFILE_REQUEST", {})
-        await self._send_profile(peer_id, "PROFILE_UPDATE")
-        link = self.links.get(peer_id)
-        if link:
+        try:
+            await self.send_packet(
+                peer_id,
+                "HELLO",
+                {
+                    "nodeId": self.identity.node_id,
+                    "nickname": "bootstrap-peer",
+                    "softwareVersion": "mycelium-python-peer/0.1",
+                    "protocolVersion": 1,
+                    "capabilities": ["profiles", "posts", "relay-v1"],
+                },
+            )
+            if self.links.get(peer_id) is not link or not link.is_open:
+                return
+            await self.send_packet(peer_id, "PROFILE_REQUEST", {})
+            if self.links.get(peer_id) is not link or not link.is_open:
+                return
+            await self._send_profile(peer_id, "PROFILE_UPDATE")
+        except ConnectionError as error:
+            # A newly opened direct session can close while its initial packets
+            # are being sent. Treat that as a normal connection race, not an
+            # unobserved background-task exception.
+            logging.debug("Peer %s disconnected during initial handshake: %s", peer_id, error)
+            return
+        if self.links.get(peer_id) is link and link.is_open:
             link.start_liveness()
-        logging.info("Data channel opened with %s", peer_id)
+            logging.info("Data channel opened with %s", peer_id)
 
     async def _send_profile(self, peer_id: str, packet_type: str) -> None:
         profile = {
@@ -1180,14 +1689,24 @@ class PeerNode:
             "bio": self.bio,
             "following": self.store.is_following(peer_id),
             "timestamp": utc_now(),
-            **({
-                "encryptionPublicKey": self.encryption_public_key,
-                "encryptionKeyBinding": self.identity_object["payload"]["encryption_key_binding"],
-            } if self.identity_object else {}),
+            **(
+                {
+                    "encryptionPublicKey": self.encryption_public_key,
+                    "encryptionKeyBinding": self.identity_object["payload"][
+                        "encryption_key_binding"
+                    ],
+                }
+                if self.identity_object
+                else {}
+            ),
         }
-        await self.send_packet(peer_id, packet_type, {
-            "profile": profile,
-        })
+        await self.send_packet(
+            peer_id,
+            packet_type,
+            {
+                "profile": profile,
+            },
+        )
 
     def _next_profile_sequence(self) -> int:
         stored = self.store.get_setting("profile_sequence")
@@ -1210,7 +1729,10 @@ class PeerNode:
             logging.debug("Rejected object from %s: object is not a JSON object", peer_id)
             return "rejected"
         if not self._object_within_limit(value):
-            logging.info("Rejected object from %s: object exceeds the size limit or is not JSON-safe", peer_id)
+            logging.info(
+                "Rejected object from %s: object exceeds the size limit or is not JSON-safe",
+                peer_id,
+            )
             return "rejected"
         if value.get("object_type") == "mycelium.delete-request":
             accepted = await self._accept_delete_request(value)
@@ -1225,7 +1747,10 @@ class PeerNode:
         is_post = value.get("object_type") == "mycelium.post"
         if not accepted and not is_post:
             if value.get("object_type") == "mycelium.delete-request":
-                logging.info("Rejected delete request from %s: invalid, unauthorized, expired, or duplicate", peer_id)
+                logging.info(
+                    "Rejected delete request from %s: invalid, unauthorized, expired, or duplicate",
+                    peer_id,
+                )
             else:
                 target = value.get("object_id")
                 payload = value.get("payload")
@@ -1233,10 +1758,15 @@ class PeerNode:
                 if (isinstance(target, str) and self.store.is_tombstoned(target)) or (
                     isinstance(parent_id, str) and self.store.is_tombstoned(parent_id)
                 ):
-                    logging.info("Rejected object from %s: object or parent is tombstoned", peer_id)
+                    logging.info(
+                        "Rejected object from %s: object or parent is tombstoned",
+                        peer_id,
+                    )
                     return "rejected"
                 logging.debug("Object already stored on peer %s: %s", peer_id, target)
-            return "rejected" if value.get("object_type") == "mycelium.delete-request" else "duplicate"
+            return (
+                "rejected" if value.get("object_type") == "mycelium.delete-request" else "duplicate"
+            )
         if accepted:
             logging.info("Stored validated object %s", value["object_id"])
         objects_to_replicate: list[dict[str, Any]]
@@ -1246,9 +1776,9 @@ class PeerNode:
                 objects_to_replicate = chain
             else:
                 objects_to_replicate = [
-                    item for item in chain
-                    if item["object_id"] != value["object_id"]
-                    and item["object_id"] in newly_cached
+                    item
+                    for item in chain
+                    if item["object_id"] != value["object_id"] and item["object_id"] in newly_cached
                 ]
         elif accepted:
             objects_to_replicate = [value]
@@ -1282,13 +1812,21 @@ class PeerNode:
                 break
             visited.add(parent_id)
             parent = self.store.get_object(parent_id)
-            if (not parent or parent.get("object_type") != "mycelium.post"
-                    or not validate_object(parent) or object_expired(parent)):
+            if (
+                not parent
+                or parent.get("object_type") != "mycelium.post"
+                or not validate_object(parent)
+                or object_expired(parent)
+            ):
                 parent = await self._find_post_parent(parent_id)
-            if (not parent or parent.get("object_id") != parent_id
-                    or parent.get("object_type") != "mycelium.post"
-                    or not validate_object(parent) or object_expired(parent)
-                    or self.store.is_tombstoned(parent_id)):
+            if (
+                not parent
+                or parent.get("object_id") != parent_id
+                or parent.get("object_type") != "mycelium.post"
+                or not validate_object(parent)
+                or object_expired(parent)
+                or self.store.is_tombstoned(parent_id)
+            ):
                 break
             if self.store.put_object(parent) or parent_id in self.find_newly_cached:
                 newly_cached.add(parent_id)
@@ -1302,7 +1840,11 @@ class PeerNode:
             return None
         cached = self.store.get_object(object_id)
         if cached:
-            return cached if cached.get("object_type") == "mycelium.post" and validate_object(cached) else None
+            return (
+                cached
+                if cached.get("object_type") == "mycelium.post" and validate_object(cached)
+                else None
+            )
         now = time.monotonic()
         previous = self.parent_lookup_cache.get(object_id)
         if previous and now - previous[0] < 10:
@@ -1310,7 +1852,10 @@ class PeerNode:
         task = asyncio.create_task(self._fetch_post_parent(object_id))
         self.parent_lookup_cache[object_id] = (now, task)
         while len(self.parent_lookup_cache) > 256:
-            oldest = min(self.parent_lookup_cache, key=lambda key: self.parent_lookup_cache[key][0])
+            oldest = min(
+                self.parent_lookup_cache,
+                key=lambda key: self.parent_lookup_cache[key][0],
+            )
             self.parent_lookup_cache.pop(oldest, None)
         return await task
 
@@ -1327,21 +1872,29 @@ class PeerNode:
             find_window.append(now_monotonic)
             request_id = str(uuid.uuid4())
             expires_at = time.time() + FIND_LIFETIME_SECONDS
-            future: asyncio.Future[dict[str, Any] | None] = asyncio.get_running_loop().create_future()
+            future: asyncio.Future[dict[str, Any] | None] = (
+                asyncio.get_running_loop().create_future()
+            )
             lookup = ParentLookup(request_id, peer_id, object_id, expires_at, future)
             self.parent_lookups[request_id] = lookup
-            expires_text = datetime.fromtimestamp(expires_at, timezone.utc).isoformat(
-                timespec="milliseconds"
-            ).replace("+00:00", "Z")
+            expires_text = (
+                datetime.fromtimestamp(expires_at, timezone.utc)
+                .isoformat(timespec="milliseconds")
+                .replace("+00:00", "Z")
+            )
             try:
-                await self.send_packet(peer_id, "FIND", {
-                    "requested_objects": [object_id],
-                    "object_id": object_id,
-                    "requestId": request_id,
-                    "ttl": 2,
-                    "expiresAt": expires_text,
-                    "origin": self.identity.node_id,
-                })
+                await self.send_packet(
+                    peer_id,
+                    "FIND",
+                    {
+                        "requested_objects": [object_id],
+                        "object_id": object_id,
+                        "requestId": request_id,
+                        "ttl": 2,
+                        "expiresAt": expires_text,
+                        "origin": self.identity.node_id,
+                    },
+                )
                 result = await asyncio.wait_for(future, FIND_LIFETIME_SECONDS)
                 if result and result.get("object_type") == "mycelium.post":
                     self.find_sources[object_id] = peer_id
@@ -1360,7 +1913,7 @@ class PeerNode:
         raw_budget = policy.get("replication_budget", REPLICATION_BUDGET)
         budget = int(raw_budget) if is_safe_integer(raw_budget) else REPLICATION_BUDGET
         targets = [peer for peer in self.connected_peers() if peer != source_peer]
-        for target in targets[:max(0, min(64, budget) - 1)]:
+        for target in targets[: max(0, min(64, budget) - 1)]:
             try:
                 await self.send_packet(target, "OBJECT_STORE", {"object": value})
             except (ConnectionError, ValueError):
@@ -1387,8 +1940,13 @@ class PeerNode:
         created = parse_time(request.get("created_at"))
         expires = parse_time(request.get("expires_at"))
         now = time.time()
-        if (created is None or expires is None or expires <= created
-                or expires > created + 3 * 24 * 60 * 60 or expires <= now):
+        if (
+            created is None
+            or expires is None
+            or expires <= created
+            or expires > created + 3 * 24 * 60 * 60
+            or expires <= now
+        ):
             return False
         payload = request.get("payload")
         if not isinstance(payload, dict):
@@ -1397,16 +1955,20 @@ class PeerNode:
         target_type = payload.get("target_object_type")
         target_author = payload.get("target_author")
         target_created = payload.get("target_created_at")
-        if (payload.get("command") != "delete" or not isinstance(target_id, str)
-                or not HEX_SHA256.fullmatch(target_id)
-                or target_type not in ("mycelium.post", "mycelium.dm")
-                or target_author != request.get("author")
-                or not isinstance(target_created, str)
-                or parse_time(target_created) is None):
+        if (
+            payload.get("command") != "delete"
+            or not isinstance(target_id, str)
+            or not HEX_SHA256.fullmatch(target_id)
+            or target_type not in ("mycelium.post", "mycelium.dm")
+            or target_author != request.get("author")
+            or not isinstance(target_created, str)
+            or parse_time(target_created) is None
+        ):
             return False
         recipient = payload.get("target_recipient")
-        if ((target_type == "mycelium.dm" and (not isinstance(recipient, str) or not recipient))
-                or (target_type == "mycelium.post" and recipient is not None)):
+        if (target_type == "mycelium.dm" and (not isinstance(recipient, str) or not recipient)) or (
+            target_type == "mycelium.post" and recipient is not None
+        ):
             return False
         version = payload.get("target_object_id_version")
         content_hash = payload.get("target_content_hash")
@@ -1419,8 +1981,12 @@ class PeerNode:
             return False
         authorized = False
         if content_hash is not None or target_proof is not None:
-            if (not isinstance(content_hash, str) or not HEX_SHA256.fullmatch(content_hash)
-                    or not isinstance(target_proof, str) or not target_proof):
+            if (
+                not isinstance(content_hash, str)
+                or not HEX_SHA256.fullmatch(content_hash)
+                or not isinstance(target_proof, str)
+                or not target_proof
+            ):
                 return False
             if version == 3:
                 proof = {
@@ -1434,17 +2000,25 @@ class PeerNode:
                     target_proof,
                 )
             elif version in (None, 2):
-                expected_id = hashlib.sha256(canonicalize({
-                    "domain": "mycelium.object-id.v2",
-                    "author": target_author,
-                    "content_hash": content_hash,
-                }).encode("utf-8")).hexdigest()
-                proof = canonicalize({
-                    "domain": "mycelium.object-author-proof.v2",
-                    "author": target_author,
-                    "content_hash": content_hash,
-                })
-                authorized = expected_id == target_id and verify_signature(target_author, proof, target_proof)
+                expected_id = hashlib.sha256(
+                    canonicalize(
+                        {
+                            "domain": "mycelium.object-id.v2",
+                            "author": target_author,
+                            "content_hash": content_hash,
+                        }
+                    ).encode("utf-8")
+                ).hexdigest()
+                proof = canonicalize(
+                    {
+                        "domain": "mycelium.object-author-proof.v2",
+                        "author": target_author,
+                        "content_hash": content_hash,
+                    }
+                )
+                authorized = expected_id == target_id and verify_signature(
+                    target_author, proof, target_proof
+                )
             else:
                 return False
         else:
@@ -1458,15 +2032,18 @@ class PeerNode:
             )
         if not authorized:
             return False
-        return self.store.apply_tombstone({
-            "target_object_id": target_id,
-            "target_object_type": target_type,
-            "target_author": target_author,
-            "target_created_at": target_created,
-            **({"target_recipient": recipient} if recipient is not None else {}),
-            "delete_request_id": request["object_id"],
-            "deleted_at": utc_now(),
-        }, request)
+        return self.store.apply_tombstone(
+            {
+                "target_object_id": target_id,
+                "target_object_type": target_type,
+                "target_author": target_author,
+                "target_created_at": target_created,
+                **({"target_recipient": recipient} if recipient is not None else {}),
+                "delete_request_id": request["object_id"],
+                "deleted_at": utc_now(),
+            },
+            request,
+        )
 
     async def _handle_find(self, peer_id: str, packet: dict[str, Any]) -> None:
         if len(self.find_states) + len(self.parent_lookups) >= MAX_FIND_IN_FLIGHT:
@@ -1486,12 +2063,20 @@ class PeerNode:
         ids = payload.get("requested_objects")
         if ids is None and isinstance(payload.get("object_id"), str):
             ids = [payload["object_id"]]
-        if (not isinstance(request_id, str) or not request_id or len(request_id) > 128
-                or not is_safe_integer(ttl) or ttl < 0 or ttl > FIND_MAX_TTL
-                or expires is None or expires <= time.time()
-                or expires > time.time() + FIND_LIFETIME_SECONDS + 2
-                or not isinstance(ids, list) or len(ids) > FIND_MAX_IDS
-                or any(not isinstance(item, str) or not HEX_SHA256.fullmatch(item) for item in ids)):
+        if (
+            not isinstance(request_id, str)
+            or not request_id
+            or len(request_id) > 128
+            or not is_safe_integer(ttl)
+            or ttl < 0
+            or ttl > FIND_MAX_TTL
+            or expires is None
+            or expires <= time.time()
+            or expires > time.time() + FIND_LIFETIME_SECONDS + 2
+            or not isinstance(ids, list)
+            or len(ids) > FIND_MAX_IDS
+            or any(not isinstance(item, str) or not HEX_SHA256.fullmatch(item) for item in ids)
+        ):
             return
         self._prune_request_cache()
         if request_id in self.seen_requests or request_id in self.find_states:
@@ -1525,7 +2110,9 @@ class PeerNode:
             request_id=request_id,
             upstream=peer_id,
             expires_at=expires,
-            origin=payload.get("origin") if isinstance(payload.get("origin"), str) else packet["sender"],
+            origin=payload.get("origin")
+            if isinstance(payload.get("origin"), str)
+            else packet["sender"],
             response_object_id=ids[0] if query_value is None and len(ids) == 1 else "",
             object_ids=object_ids,
             query=query_value,
@@ -1534,12 +2121,16 @@ class PeerNode:
         )
         self.find_states[request_id] = state
         should_forward = ttl > 0 and (
-            query_value is not None or any(object_id not in state.objects for object_id in object_ids)
+            query_value is not None
+            or any(object_id not in state.objects for object_id in object_ids)
         )
-        children = [
-            candidate for candidate in self.connected_peers()
-            if candidate != peer_id
-        ][:FIND_FANOUT] if should_forward else []
+        children = (
+            [candidate for candidate in self.connected_peers() if candidate != peer_id][
+                :FIND_FANOUT
+            ]
+            if should_forward
+            else []
+        )
         if query_value and query_value.get("order") == "created_at_desc":
             local_objects.sort(
                 key=lambda obj: (parse_time(obj["created_at"]) or 0, obj["object_id"]),
@@ -1550,18 +2141,35 @@ class PeerNode:
         if children:
             state.timer = asyncio.create_task(self._expire_find(state))
             for child in children:
-                forwarded = new_packet(self.identity.node_id, child, "FIND", {
-                    **{
-                        key: value for key, value in payload.items()
-                        if key in {
-                            "requested_objects", "object_id", "requestId", "expiresAt",
-                            "origin", "object_type", "author", "recipient",
-                            "created_after", "created_before", "page_before", "since",
-                            "limit", "order",
-                        }
+                forwarded = new_packet(
+                    self.identity.node_id,
+                    child,
+                    "FIND",
+                    {
+                        **{
+                            key: value
+                            for key, value in payload.items()
+                            if key
+                            in {
+                                "requested_objects",
+                                "object_id",
+                                "requestId",
+                                "expiresAt",
+                                "origin",
+                                "object_type",
+                                "author",
+                                "recipient",
+                                "created_after",
+                                "created_before",
+                                "page_before",
+                                "since",
+                                "limit",
+                                "order",
+                            }
+                        },
+                        "ttl": ttl - 1,
                     },
-                    "ttl": ttl - 1,
-                })
+                )
                 try:
                     await self.send(child, forwarded)
                 except (ConnectionError, ValueError):
@@ -1576,8 +2184,15 @@ class PeerNode:
 
     def _find_query(self, payload: dict[str, Any]) -> dict[str, Any] | None | bool:
         keys = (
-            "object_type", "author", "recipient", "created_after",
-            "created_before", "page_before", "since", "limit", "order",
+            "object_type",
+            "author",
+            "recipient",
+            "created_after",
+            "created_before",
+            "page_before",
+            "since",
+            "limit",
+            "order",
         )
         if not any(key in payload for key in keys):
             return None
@@ -1598,16 +2213,20 @@ class PeerNode:
                 query[key] = payload[key]
         if "page_before" in payload:
             cursor = payload["page_before"]
-            if (not isinstance(cursor, dict) or parse_time(cursor.get("created_at")) is None
-                    or not isinstance(cursor.get("object_id"), str)
-                    or not HEX_SHA256.fullmatch(cursor["object_id"])):
+            if (
+                not isinstance(cursor, dict)
+                or parse_time(cursor.get("created_at")) is None
+                or not isinstance(cursor.get("object_id"), str)
+                or not HEX_SHA256.fullmatch(cursor["object_id"])
+            ):
                 return False
             query["page_before"] = cursor
         if "limit" in payload:
             limit = payload["limit"]
             query["limit"] = (
                 min(int(limit), FIND_MAX_QUERY)
-                if is_safe_integer(limit) and limit > 0 else FIND_MAX_QUERY
+                if is_safe_integer(limit) and limit > 0
+                else FIND_MAX_QUERY
             )
         else:
             query["limit"] = FIND_MAX_QUERY
@@ -1631,12 +2250,14 @@ class PeerNode:
                 candidate = payload.get("object")
                 candidates = [candidate] if isinstance(candidate, dict) else []
             for candidate in candidates:
-                if (not isinstance(candidate, dict)
-                        or candidate.get("object_id") != lookup.object_id
-                        or not self._object_within_limit(candidate)
-                        or not validate_peer_object(candidate)
-                        or object_expired(candidate)
-                        or self.store.is_tombstoned(lookup.object_id)):
+                if (
+                    not isinstance(candidate, dict)
+                    or candidate.get("object_id") != lookup.object_id
+                    or not self._object_within_limit(candidate)
+                    or not validate_peer_object(candidate)
+                    or object_expired(candidate)
+                    or self.store.is_tombstoned(lookup.object_id)
+                ):
                     continue
                 if candidate.get("object_type") == "mycelium.delete-request":
                     if await self._accept_delete_request(candidate):
@@ -1702,10 +2323,7 @@ class PeerNode:
                     or (
                         not state.pending_children
                         and not state.failed_children
-                        and (
-                            not requires_pagination
-                            or state.children_pagination_supported
-                        )
+                        and (not requires_pagination or state.children_pagination_supported)
                     )
                 ),
             )
@@ -1771,7 +2389,8 @@ class PeerNode:
             response_object_id=state.response_object_id,
             pagination_supported=(
                 state.children_pagination_supported
-                if state.query and state.query.get("order") == "created_at_desc" else None
+                if state.query and state.query.get("order") == "created_at_desc"
+                else None
             ),
             has_more=state.has_more or overflow if state.query else None,
         )
@@ -1794,7 +2413,9 @@ class PeerNode:
             "requestId": request_id,
             "complete": complete,
             "origin": origin,
-            "expiresAt": datetime.fromtimestamp(expires, timezone.utc).isoformat().replace("+00:00", "Z"),
+            "expiresAt": datetime.fromtimestamp(expires, timezone.utc)
+            .isoformat()
+            .replace("+00:00", "Z"),
         }
         if len(objects) == 1:
             payload["object"] = objects[0]
@@ -1804,7 +2425,12 @@ class PeerNode:
             payload["has_more"] = has_more
         while objects:
             candidate = new_packet(self.identity.node_id, peer_id, "FIND_RESPONSE", payload)
-            if len(json.dumps(candidate, ensure_ascii=False, separators=(",", ":")).encode("utf-8")) <= MAX_FIND_RESPONSE_BYTES - 256:
+            if (
+                len(
+                    json.dumps(candidate, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+                )
+                <= MAX_FIND_RESPONSE_BYTES - 256
+            ):
                 break
             objects.pop()
             payload["objects"] = objects
@@ -1820,16 +2446,17 @@ class PeerNode:
     def _prune_request_cache(self) -> None:
         now = time.time()
         self.seen_requests = {
-            request_id: expiry for request_id, expiry in self.seen_requests.items()
-            if expiry > now
+            request_id: expiry for request_id, expiry in self.seen_requests.items() if expiry > now
         }
 
     def handle_peer_list(self, peers: Any) -> None:
         if not isinstance(peers, list):
             return
         online = {
-            peer for peer in peers
-            if isinstance(peer, str) and PEER_ID_PATTERN.fullmatch(peer)
+            peer
+            for peer in peers
+            if isinstance(peer, str)
+            and PEER_ID_PATTERN.fullmatch(peer)
             and peer != self.identity.node_id
         }
         online = set(sorted(online)[:512])
@@ -1838,21 +2465,27 @@ class PeerNode:
             self.store.add_peer(peer_id, time.time())
 
     async def maintain_connections(self) -> None:
-        candidates = list(dict.fromkeys(
-            list(self.online_peers) + self.store.known_peers() + list(self.pool_peers)
-        ))
+        candidates = list(
+            dict.fromkeys(
+                list(self.online_peers)
+                + self.store.known_peers()
+                + list(self.pool_peers)
+                + (list(self.bootstrap_peer_ids) if self.libp2p_transport else [])
+            )
+        )
         candidate_ids = set(candidates)
         self.attempts = {
-            peer_id: attempt for peer_id, attempt in self.attempts.items()
+            peer_id: attempt
+            for peer_id, attempt in self.attempts.items()
             if peer_id in candidate_ids
         }
         connected_or_connecting = {
-            peer_id for peer_id, link in self.links.items()
-            if not link.closed
+            peer_id for peer_id, link in self.links.items() if not link.closed
         }
         slots = max(0, self.max_peers - len(connected_or_connecting))
         candidates = sorted(
-            peer_id for peer_id in candidates
+            peer_id
+            for peer_id in candidates
             if peer_id != self.identity.node_id and peer_id not in connected_or_connecting
         )
         if candidates:
@@ -1880,10 +2513,16 @@ class PeerNode:
                 continue
             try:
                 await self._create_offer(peer_id)
-                self.attempts[peer_id] = (count + 1, time.monotonic() + min(300, 2 ** min(count, 8)))
+                self.attempts[peer_id] = (
+                    count + 1,
+                    time.monotonic() + min(300, 2 ** min(count, 8)),
+                )
                 slots -= 1
             except Exception as error:
-                self.attempts[peer_id] = (count + 1, time.monotonic() + min(300, 2 ** min(count, 8)))
+                self.attempts[peer_id] = (
+                    count + 1,
+                    time.monotonic() + min(300, 2 ** min(count, 8)),
+                )
                 logging.warning("Could not start connection to %s: %s", peer_id, error)
 
     async def _create_offer(self, peer_id: str) -> None:
@@ -1898,16 +2537,18 @@ class PeerNode:
             link.bind_channel(link.channel)
             offer = await pc.createOffer()
             await pc.setLocalDescription(offer)
-            await self._send_signal({
-                "type": "offer",
-                "from": self.identity.node_id,
-                "to": peer_id,
-                "payload": {
-                    "type": pc.localDescription.type,
-                    "sdp": pc.localDescription.sdp,
-                    "negotiationId": link.negotiation_id,
-                },
-            })
+            await self._send_signal(
+                {
+                    "type": "offer",
+                    "from": self.identity.node_id,
+                    "to": peer_id,
+                    "payload": {
+                        "type": pc.localDescription.type,
+                        "sdp": pc.localDescription.sdp,
+                        "negotiationId": link.negotiation_id,
+                    },
+                }
+            )
         except Exception:
             await link.close()
             raise
@@ -1922,8 +2563,12 @@ class PeerNode:
         if not isinstance(message, dict):
             return
         sender = message.get("from")
-        if (not isinstance(sender, str) or not PEER_ID_PATTERN.fullmatch(sender)
-                or sender == self.identity.node_id or message.get("to") != self.identity.node_id):
+        if (
+            not isinstance(sender, str)
+            or not PEER_ID_PATTERN.fullmatch(sender)
+            or sender == self.identity.node_id
+            or message.get("to") != self.identity.node_id
+        ):
             return
         kind = message.get("type")
         if kind not in ("offer", "answer", "ice-candidate"):
@@ -1943,11 +2588,19 @@ class PeerNode:
                 if link.is_open:
                     logging.info("Ignoring offer from %s: peer link is already open", sender)
                     return
-                if link.outgoing and not should_yield_to_remote_offer(self.identity.node_id, sender):
-                    logging.info("Ignoring colliding offer from %s: local peer is the elected initiator", sender)
+                if link.outgoing and not should_yield_to_remote_offer(
+                    self.identity.node_id, sender
+                ):
+                    logging.info(
+                        "Ignoring colliding offer from %s: local peer is the elected initiator",
+                        sender,
+                    )
                     return
                 if not link.outgoing and link.remote_offer_accepted:
-                    logging.info("Ignoring competing offer from %s: an inbound negotiation is already active", sender)
+                    logging.info(
+                        "Ignoring competing offer from %s: an inbound negotiation is already active",
+                        sender,
+                    )
                     return
                 if link.outgoing:
                     # The higher fingerprint is polite and yields to the lower peer's offer.
@@ -1983,7 +2636,11 @@ class PeerNode:
     async def _handle_discovery_packet(self, packet: Any) -> None:
         if isinstance(packet, dict) and packet.get("type") == "TRANSPORT_BINDING_RESULT":
             request_id = packet.get("request_id")
-            publish_future = self._transport_binding_publish_requests.get(request_id) if isinstance(request_id, str) else None
+            publish_future = (
+                self._transport_binding_publish_requests.get(request_id)
+                if isinstance(request_id, str)
+                else None
+            )
             if publish_future is not None:
                 if packet.get("ok") is True and type(packet.get("revision")) is int:
                     if not publish_future.done():
@@ -1992,9 +2649,15 @@ class PeerNode:
                     error = packet.get("error")
                     code = error.get("code") if isinstance(error, dict) else "INVALID_RESPONSE"
                     if not publish_future.done():
-                        publish_future.set_exception(BindingError(str(code), "Transport-binding publication failed"))
+                        publish_future.set_exception(
+                            BindingError(str(code), "Transport-binding publication failed")
+                        )
                 return
-            pending = self._transport_binding_requests.get(request_id) if isinstance(request_id, str) else None
+            pending = (
+                self._transport_binding_requests.get(request_id)
+                if isinstance(request_id, str)
+                else None
+            )
             if pending is None:
                 return
             cache_key, future = pending
@@ -2020,8 +2683,10 @@ class PeerNode:
             peers = packet["payload"].get("peers")
             if isinstance(peers, list):
                 candidates = {
-                    peer for peer in peers
-                    if isinstance(peer, str) and PEER_ID_PATTERN.fullmatch(peer)
+                    peer
+                    for peer in peers
+                    if isinstance(peer, str)
+                    and PEER_ID_PATTERN.fullmatch(peer)
                     and peer != self.identity.node_id
                 }
                 self.pool_peers = set(sorted(candidates)[:512])
@@ -2032,8 +2697,23 @@ class PeerNode:
             try:
                 await self._start_libp2p_transport()
             except Exception as error:
-                logging.warning("Optional py-libp2p transport unavailable; continuing with aiortc: %s", error)
+                logging.warning(
+                    "Optional py-libp2p transport unavailable; continuing with aiortc: %s",
+                    error,
+                )
                 self.libp2p_enabled = False
+            if self.libp2p_enabled:
+                try:
+                    self._load_bootstrap_cache()
+                except Exception as error:
+                    logging.warning(
+                        "Initial bootstrap cache load failed; continuing without cached candidates: %s",
+                        error,
+                    )
+                # Network fetches must not delay the signalling connection or direct
+                # attempts using an already-persisted bootstrap cache.
+                self.bootstrap_refresh_task = asyncio.create_task(self._bootstrap_refresh_loop())
+                self.libp2p_maintenance_task = asyncio.create_task(self._maintenance_loop())
         while not self.stopping:
             try:
                 logging.info("Connecting to signalling service %s", signal_url)
@@ -2047,6 +2727,7 @@ class PeerNode:
                     self.signalling = socket
                     self._signalling_lost.clear()
                     await socket.send(json.dumps({"type": "register", "id": self.identity.node_id}))
+                    await self._publish_identity_object_to_discovery()
                     if self.libp2p_transport and (
                         self.libp2p_binding_refresh_task is None
                         or self.libp2p_binding_refresh_task.done()
@@ -2055,11 +2736,18 @@ class PeerNode:
                             self._transport_binding_refresh_loop()
                         )
                     delay = 1.0
-                    maintenance = asyncio.create_task(self._maintenance_loop())
+                    maintenance = (
+                        None
+                        if self.libp2p_enabled
+                        else asyncio.create_task(self._maintenance_loop())
+                    )
                     pool_refresh = asyncio.create_task(self._peer_pool_loop())
                     try:
                         async for raw in socket:
-                            if not isinstance(raw, str) or len(raw.encode("utf-8")) > MAX_PACKET_BYTES:
+                            if (
+                                not isinstance(raw, str)
+                                or len(raw.encode("utf-8")) > MAX_PACKET_BYTES
+                            ):
                                 continue
                             try:
                                 message = json.loads(raw)
@@ -2068,7 +2756,9 @@ class PeerNode:
                             if isinstance(message, dict) and message.get("type") == "peer-list":
                                 self.handle_peer_list(message.get("peers"))
                             elif isinstance(message, dict) and message.get("type") in (
-                                "offer", "answer", "ice-candidate",
+                                "offer",
+                                "answer",
+                                "ice-candidate",
                             ):
                                 await self.handle_signal(message)
                             else:
@@ -2076,9 +2766,13 @@ class PeerNode:
                     finally:
                         self.signalling = None
                         self._signalling_lost.set()
-                        maintenance.cancel()
+                        if maintenance is not None:
+                            maintenance.cancel()
                         pool_refresh.cancel()
-                        await asyncio.gather(maintenance, pool_refresh, return_exceptions=True)
+                        await asyncio.gather(
+                            *(task for task in (maintenance, pool_refresh) if task is not None),
+                            return_exceptions=True,
+                        )
                         self.online_peers.clear()
                         await self._close_pending_links()
             except asyncio.CancelledError:
@@ -2102,9 +2796,10 @@ class PeerNode:
         while True:
             await asyncio.sleep(60)
             if self.signalling:
-                packet = sign_packet(self.identity, new_packet(
-                    self.identity.node_id, "discovery-server", "PEER_POOL_GET", {}
-                ))
+                packet = sign_packet(
+                    self.identity,
+                    new_packet(self.identity.node_id, "discovery-server", "PEER_POOL_GET", {}),
+                )
                 try:
                     await self.signalling.send(json.dumps(packet, separators=(",", ":")))
                 except Exception as error:
@@ -2119,10 +2814,22 @@ class PeerNode:
 
     async def close(self) -> None:
         self.stopping = True
-        if self.libp2p_binding_refresh_task:
-            self.libp2p_binding_refresh_task.cancel()
-            await asyncio.gather(self.libp2p_binding_refresh_task, return_exceptions=True)
-            self.libp2p_binding_refresh_task = None
+        background_tasks = [
+            task
+            for task in (
+                self.bootstrap_refresh_task,
+                self.libp2p_maintenance_task,
+                self.libp2p_binding_refresh_task,
+            )
+            if task is not None
+        ]
+        for task in background_tasks:
+            task.cancel()
+        if background_tasks:
+            await asyncio.gather(*background_tasks, return_exceptions=True)
+        self.bootstrap_refresh_task = None
+        self.libp2p_maintenance_task = None
+        self.libp2p_binding_refresh_task = None
         self._fail_parent_lookups()
         for peer_id, state in list(self.feed_syncs.items()):
             self._finish_feed_sync(peer_id, state)
@@ -2137,9 +2844,10 @@ class PeerNode:
             if state.timer:
                 state.timer.cancel()
         links = list(self.links.values())
-        await asyncio.gather(*(
-            link.close() for link in links if callable(getattr(link, "close", None))
-        ), return_exceptions=True)
+        await asyncio.gather(
+            *(link.close() for link in links if callable(getattr(link, "close", None))),
+            return_exceptions=True,
+        )
         tasks = list(self.packet_tasks)
         for task in tasks:
             task.cancel()
@@ -2235,10 +2943,14 @@ class PeerLink:
             ping_id = str(uuid.uuid4())
             self.pending_ping = (ping_id, time.monotonic())
             try:
-                await self.node.send_packet(self.peer_id, "PING", {
-                    "pingId": ping_id,
-                    "sentAt": utc_now(),
-                })
+                await self.node.send_packet(
+                    self.peer_id,
+                    "PING",
+                    {
+                        "pingId": ping_id,
+                        "sentAt": utc_now(),
+                    },
+                )
             except (ConnectionError, ValueError):
                 await self.close()
                 return
@@ -2266,16 +2978,18 @@ class PeerLink:
                 await self.pc.setLocalDescription(answer)
                 if self.closed:
                     return
-                await self.node._send_signal({
-                    "type": "answer",
-                    "from": self.node.identity.node_id,
-                    "to": self.peer_id,
-                    "payload": {
-                        "type": self.pc.localDescription.type,
-                        "sdp": self.pc.localDescription.sdp,
-                        "negotiationId": self.negotiation_id,
-                    },
-                })
+                await self.node._send_signal(
+                    {
+                        "type": "answer",
+                        "from": self.node.identity.node_id,
+                        "to": self.peer_id,
+                        "payload": {
+                            "type": self.pc.localDescription.type,
+                            "sdp": self.pc.localDescription.sdp,
+                            "negotiationId": self.negotiation_id,
+                        },
+                    }
+                )
             elif kind == "answer":
                 if negotiation_id != self.negotiation_id:
                     return
@@ -2296,9 +3010,15 @@ class PeerLink:
                 candidate_sdp = candidate_value.get("candidate")
                 mid = candidate_value.get("sdpMid")
                 line = candidate_value.get("sdpMLineIndex")
-                if (not isinstance(candidate_sdp, str) or len(candidate_sdp) > 2048
-                        or (mid is not None and not isinstance(mid, str))
-                        or (line is not None and (not isinstance(line, int) or isinstance(line, bool) or line < 0))):
+                if (
+                    not isinstance(candidate_sdp, str)
+                    or len(candidate_sdp) > 2048
+                    or (mid is not None and not isinstance(mid, str))
+                    or (
+                        line is not None
+                        and (not isinstance(line, int) or isinstance(line, bool) or line < 0)
+                    )
+                ):
                     return
                 if self.pc.remoteDescription is None:
                     self.candidate_queue.append((candidate_sdp, line, mid))
@@ -2361,7 +3081,7 @@ async def _add_candidate(pc: Any, raw_candidate: str, line: int | None, mid: str
     from aiortc.sdp import candidate_from_sdp
 
     if raw_candidate.startswith("candidate:"):
-        raw_candidate = raw_candidate[len("candidate:"):]
+        raw_candidate = raw_candidate[len("candidate:") :]
     candidate = candidate_from_sdp(raw_candidate)
     candidate.sdpMid = mid
     candidate.sdpMLineIndex = line
@@ -2429,14 +3149,17 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--data-dir",
         type=Path,
-        default=Path(os.environ.get("MYCELIUM_DATA_DIR", "~/.local/share/mycelium-peer")).expanduser(),
+        default=Path(
+            os.environ.get("MYCELIUM_DATA_DIR", "~/.local/share/mycelium-peer")
+        ).expanduser(),
         help="directory for SQLite state and, unless overridden, identity.json",
     )
     parser.add_argument(
         "--identity-file",
         type=Path,
         default=Path(os.environ["MYCELIUM_IDENTITY_FILE"]).expanduser()
-        if os.environ.get("MYCELIUM_IDENTITY_FILE") else None,
+        if os.environ.get("MYCELIUM_IDENTITY_FILE")
+        else None,
         help="persistent identity file (default: <data-dir>/identity.json)",
     )
     parser.add_argument(
@@ -2448,7 +3171,9 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--cache-mb",
         type=int,
-        default=int(os.environ.get("MYCELIUM_CACHE_MB", str(DEFAULT_OBJECT_CACHE_BYTES // (1024 * 1024)))),
+        default=int(
+            os.environ.get("MYCELIUM_CACHE_MB", str(DEFAULT_OBJECT_CACHE_BYTES // (1024 * 1024)))
+        ),
         help="maximum serialized object JSON bytes to retain, in MiB (default: 2048)",
     )
     parser.add_argument(
@@ -2482,21 +3207,63 @@ def parse_args() -> argparse.Namespace:
     )
     parser.set_defaults(auto_follow_back=auto_follow_back_default)
     parser.add_argument(
-        "--libp2p-enabled", action="store_true",
-        default=_environment_bool("MYCELIUM_LIBP2P_ENABLED") if os.environ.get("MYCELIUM_LIBP2P_ENABLED") else False,
+        "--libp2p-enabled",
+        action="store_true",
+        default=_environment_bool("MYCELIUM_LIBP2P_ENABLED")
+        if os.environ.get("MYCELIUM_LIBP2P_ENABLED")
+        else False,
         help="enable the experimental optional py-libp2p WebRTC Direct transport",
     )
     parser.add_argument(
-        "--libp2p-listen-host", default=os.environ.get("MYCELIUM_LIBP2P_LISTEN_HOST", "127.0.0.1"),
+        "--libp2p-listen-host",
+        default=os.environ.get("MYCELIUM_LIBP2P_LISTEN_HOST", "127.0.0.1"),
         help="IPv4 address for the optional WebRTC Direct UDP listener (default: loopback)",
     )
     parser.add_argument(
-        "--libp2p-port", type=int, default=int(os.environ.get("MYCELIUM_LIBP2P_PORT", "0")),
+        "--libp2p-port",
+        type=int,
+        default=int(os.environ.get("MYCELIUM_LIBP2P_PORT", "0")),
         help="UDP port for WebRTC Direct (default: OS-assigned; use a fixed port for public ingress)",
     )
     parser.add_argument(
-        "--libp2p-advertise-ip", default=os.environ.get("MYCELIUM_LIBP2P_ADVERTISE_IP"),
+        "--libp2p-advertise-ip",
+        default=os.environ.get("MYCELIUM_LIBP2P_ADVERTISE_IP"),
         help="verified public IPv4 address to advertise for WebRTC Direct",
+    )
+    parser.add_argument(
+        "--libp2p-relay-multiaddr",
+        default=os.environ.get("MYCELIUM_LIBP2P_RELAY_MULTIADDR"),
+        help="explicit TLS WebSocket relay endpoint allowlisted for private WebRTC dials",
+    )
+    parser.add_argument(
+        "--bootstrap-endpoints",
+        default=os.environ.get("MYCELIUM_BOOTSTRAP_ENDPOINTS", ""),
+        help="semicolon-separated HTTPS signed-binding source URLs (optional; libp2p only)",
+    )
+    parser.add_argument(
+        "--bootstrap-seed-mirrors",
+        default=os.environ.get("MYCELIUM_BOOTSTRAP_SEED_MIRRORS", ""),
+        help="semicolon-separated HTTPS release-signed seed-list mirror URLs (optional; libp2p only)",
+    )
+    parser.add_argument(
+        "--bootstrap-release-key-manifest",
+        type=Path,
+        default=Path(os.environ["MYCELIUM_BOOTSTRAP_RELEASE_KEY_MANIFEST"]).expanduser()
+        if os.environ.get("MYCELIUM_BOOTSTRAP_RELEASE_KEY_MANIFEST")
+        else None,
+        help="path to the root-signed release-key manifest JSON (optional; required for seed mirrors)",
+    )
+    parser.add_argument(
+        "--bootstrap-minimum-manifest-sequence",
+        type=int,
+        default=os.environ.get("MYCELIUM_BOOTSTRAP_MINIMUM_MANIFEST_SEQUENCE"),
+        help="optional minimum accepted release-manifest sequence",
+    )
+    parser.add_argument(
+        "--bootstrap-minimum-seed-sequence",
+        type=int,
+        default=os.environ.get("MYCELIUM_BOOTSTRAP_MINIMUM_SEED_SEQUENCE"),
+        help="optional minimum accepted seed-list sequence",
     )
     parser.add_argument(
         "--log-level",
@@ -2507,12 +3274,27 @@ def parse_args() -> argparse.Namespace:
     args = parser.parse_args()
     if not 0 <= args.libp2p_port <= 65535:
         parser.error("--libp2p-port must be between 0 and 65535")
+    if (
+        args.bootstrap_minimum_manifest_sequence is not None
+        and args.bootstrap_minimum_manifest_sequence < 0
+    ):
+        parser.error("--bootstrap-minimum-manifest-sequence must be non-negative")
+    if (
+        args.bootstrap_minimum_seed_sequence is not None
+        and args.bootstrap_minimum_seed_sequence < 0
+    ):
+        parser.error("--bootstrap-minimum-seed-sequence must be non-negative")
     try:
         listen_ip = ipaddress.ip_address(args.libp2p_listen_host)
     except ValueError as error:
         parser.error(f"--libp2p-listen-host must be an IP address: {error}")
     if listen_ip.version != 4:
         parser.error("--libp2p-listen-host currently supports IPv4 only")
+    if args.libp2p_relay_multiaddr is not None:
+        try:
+            parse_relay_endpoint(args.libp2p_relay_multiaddr)
+        except TransportAddressPolicyError as error:
+            parser.error(f"--libp2p-relay-multiaddr is invalid: {error}")
     if args.libp2p_advertise_ip is not None:
         try:
             advertise_ip = ipaddress.ip_address(args.libp2p_advertise_ip)
@@ -2523,7 +3305,9 @@ def parse_args() -> argparse.Namespace:
         if args.libp2p_port == 0:
             parser.error("--libp2p-advertise-ip requires a fixed --libp2p-port")
         if args.libp2p_listen_host not in ("0.0.0.0", args.libp2p_advertise_ip):
-            parser.error("--libp2p-advertise-ip requires --libp2p-listen-host 0.0.0.0 or the same address")
+            parser.error(
+                "--libp2p-advertise-ip requires --libp2p-listen-host 0.0.0.0 or the same address"
+            )
     return args
 
 
@@ -2551,9 +3335,33 @@ async def async_main(args: argparse.Namespace) -> None:
         object_cache_limit_bytes=args.cache_mb * 1024 * 1024,
     )
     identity = write_identity(identity_path)
-    encryption_public_key = write_encryption_identity(
-        identity_path.with_suffix(".encryption.json")
-    )
+    encryption_public_key = write_encryption_identity(identity_path.with_suffix(".encryption.json"))
+    release_key_manifest = None
+    if args.bootstrap_release_key_manifest is not None:
+        manifest_path = args.bootstrap_release_key_manifest
+        if manifest_path.is_symlink() or not manifest_path.is_file():
+            raise ValueError("bootstrap release-key manifest must be a regular, non-symlink file")
+        manifest_bytes = manifest_path.read_bytes()
+        if len(manifest_bytes) > 64 * 1024:
+            raise ValueError("bootstrap release-key manifest exceeds 64 KiB")
+        release_key_manifest = json.loads(
+            manifest_bytes.decode("utf-8", errors="strict"),
+            parse_constant=_reject_json_constant,
+        )
+        if not isinstance(release_key_manifest, dict):
+            raise ValueError("bootstrap release-key manifest must contain a JSON object")
+    bootstrap_endpoints = tuple(
+        value.strip() for value in args.bootstrap_endpoints.split(";") if value.strip()
+    )[:16]
+    bootstrap_seed_mirrors = tuple(
+        value.strip() for value in args.bootstrap_seed_mirrors.split(";") if value.strip()
+    )[:16]
+    if (
+        bootstrap_endpoints or bootstrap_seed_mirrors or release_key_manifest is not None
+    ) and not args.libp2p_enabled:
+        logging.warning(
+            "Bootstrap sources are configured but optional libp2p is disabled; sources will not be used"
+        )
     node = PeerNode(
         identity,
         store,
@@ -2568,6 +3376,12 @@ async def async_main(args: argparse.Namespace) -> None:
         args.libp2p_port,
         args.data_dir / "libp2p",
         args.libp2p_advertise_ip,
+        bootstrap_endpoints,
+        bootstrap_seed_mirrors,
+        release_key_manifest,
+        args.bootstrap_minimum_manifest_sequence,
+        args.bootstrap_minimum_seed_sequence,
+        args.libp2p_relay_multiaddr,
     )
     usage = store.usage()
     counts = store.counts()
@@ -2592,9 +3406,24 @@ async def async_main(args: argparse.Namespace) -> None:
         usage["tombstone_bytes"],
         usage["disk_bytes"],
     )
+    loop = asyncio.get_running_loop()
+
+    def request_shutdown() -> None:
+        node.stopping = True
+        if node.signalling is not None:
+            asyncio.create_task(node.signalling.close())
+
+    signal_handler_installed = False
+    try:
+        loop.add_signal_handler(signal.SIGTERM, request_shutdown)
+        signal_handler_installed = True
+    except (NotImplementedError, RuntimeError):
+        pass
     try:
         await node.run(validate_signal_url(args.signal_url))
     finally:
+        if signal_handler_installed:
+            loop.remove_signal_handler(signal.SIGTERM)
         await node.close()
         store.close()
 

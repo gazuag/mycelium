@@ -25,12 +25,13 @@ export interface ConversationMessage {
   readonly text: string | null;
   readonly imageSizes?: readonly ExternalImageSize[];
   readonly deleted?: true;
-  readonly delivery?: 'pending' | 'attempted';
+  readonly delivery?: 'pending' | 'attempted' | 'delivered';
 }
 
 export interface ConversationOutboxEntry {
   readonly direct_send_attempted?: boolean;
   readonly delivered_direct?: boolean;
+  readonly delivery_acknowledged_at?: string;
   readonly replication_send_attempted?: boolean;
   readonly replicated_to?: string[];
 }
@@ -302,8 +303,8 @@ async function buildMessage({
 
   const entry = await getOutboxEntry(object.object_id);
   if (!entry) return base;
+  if (entry.delivery_acknowledged_at || entry.delivered_direct === true) return { ...base, delivery: 'delivered' };
   const wasAttempted = entry.direct_send_attempted === true
-    || entry.delivered_direct === true
     || entry.replication_send_attempted === true
     || (entry.replicated_to?.length ?? 0) > 0;
   return { ...base, delivery: wasAttempted ? 'attempted' : 'pending' };

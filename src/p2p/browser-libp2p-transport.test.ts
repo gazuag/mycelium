@@ -6,7 +6,6 @@ import { multiaddr } from '@multiformats/multiaddr';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { exportPrivateKey, exportPublicKey, generateIdentityKeyPair } from '../crypto/identity';
 import { verifyTransportBinding, type SignedTransportBinding } from '../crypto/transport-binding';
-import { advanceTransportBindingRevisions, loadTransportBindingHighestRevision } from '../storage/transport-binding-revisions';
 import {
   BrowserLibp2pTransport,
   loadOrCreateTransportPrivateKey,
@@ -101,7 +100,41 @@ describe('BrowserLibp2pTransport', () => {
     expect(node.start).toHaveBeenCalledOnce();
     expect(node.dial).not.toHaveBeenCalled();
     expect(publishBinding).not.toHaveBeenCalled();
+    expect(transport.getPublishedBinding()).toBeNull();
     expect(() => transport.setSignallingSocket({ readyState: 1 } as WebSocket)).not.toThrow();
+    await transport.stop();
+  });
+
+  it('starts and listens without discovery, then publishes its binding when signalling returns', async () => {
+    const identity = await makeIdentity();
+    const relayPeerId = peerIdFromPrivateKey(await generateKeyPair('Ed25519')).toString();
+    const node = fakeNode(() => {
+      const peerId = transport.localPeerId;
+      return peerId
+        ? [multiaddr('/dns4/relay.example.net/tcp/443/tls/ws/p2p/' + relayPeerId + '/p2p-circuit/webrtc/p2p/' + peerId)]
+        : [];
+    });
+    const publishBinding = vi.fn(async (_socket: WebSocket, record: SignedTransportBinding) => record.binding.revision);
+    const transport = new BrowserLibp2pTransport(identity, {
+      relayMultiaddr: '/dns4/relay.example.net/tcp/443/tls/ws/p2p/' + relayPeerId,
+      createNode: async () => node as never,
+      publishBinding
+    });
+
+    const started = await transport.start();
+    expect(started.published).toBe(false);
+    expect(node.start).toHaveBeenCalledOnce();
+    expect(node.dial).toHaveBeenCalledOnce();
+    expect(publishBinding).not.toHaveBeenCalled();
+    expect(transport.getPublishedBinding()).toBeNull();
+    expect(transport.getLocalBinding()?.binding.peer_id).toBe(started.peerId);
+
+    const socket = { readyState: 1, send: vi.fn() } as unknown as WebSocket;
+    transport.setSignallingSocket(socket);
+    await expect(transport.publishCurrentBinding(socket)).resolves.toBe(true);
+    await vi.waitFor(() => expect(publishBinding).toHaveBeenCalledOnce());
+    expect(transport.getPublishedBinding()?.binding.peer_id).toBe(started.peerId);
+    expect(transport.getLocalBinding()?.binding.peer_id).toBe(started.peerId);
     await transport.stop();
   });
 
@@ -127,12 +160,19 @@ describe('BrowserLibp2pTransport', () => {
 
     expect(result.published).toBe(true);
     const record = publishBinding.mock.calls[0]?.[1];
+    expect(transport.getPublishedBinding()).toEqual(record);
+    expect(transport.getPublishedBinding()).not.toBe(record);
+    const exported = transport.getPublishedBinding();
+    exported!.binding.address_leases[0].address = '/mutated';
+    expect(transport.getPublishedBinding()?.binding.address_leases[0].address)
+      .toBe(record?.binding.address_leases[0].address);
     expect(record?.binding.network_namespace).toBe(namespace);
     await expect(verifyTransportBinding(record!, {
       namespace,
       highestSeenRevision: -1
     })).resolves.toEqual(record);
     await transport.stop();
+    expect(transport.getPublishedBinding()).toBeNull();
   });
 
   it('publishes a signed binding only for the actual advertised WebRTC circuit address', async () => {
@@ -191,23 +231,7 @@ describe('BrowserLibp2pTransport', () => {
       const peerId = transportB.localPeerId;
       return peerId ? [multiaddr(`${relayMultiaddrB}/p2p-circuit/webrtc/p2p/${peerId}`)] : [];
     });
-    const publishBinding = vi.fn(async (_socket: WebSocket, record: SignedTransportBinding) => {
-      const { binding } = record;
-      const expectedRevision = await loadTransportBindingHighestRevision(
-        binding.network_namespace,
-        binding.mycelium_fingerprint,
-        binding.peer_id
-      );
-      await advanceTransportBindingRevisions([{
-        namespace: binding.network_namespace,
-        fingerprint: binding.mycelium_fingerprint,
-        peerId: binding.peer_id,
-        revision: binding.revision,
-        expectedRevision,
-        record
-      }]);
-      return binding.revision;
-    });
+    const publishBinding = vi.fn(async (_socket: WebSocket, record: SignedTransportBinding) => record.binding.revision);
 
     transportA = new BrowserLibp2pTransport(identity, {
       relayMultiaddr: relayMultiaddrA,
@@ -259,14 +283,61 @@ describe('BrowserLibp2pTransport', () => {
     expect(publishBinding).toHaveBeenCalledOnce();
     advertisedPort = 444;
     transport.setSignallingSocket(replacementSocket);
+    await expect(transport.publishCurrentBinding(replacementSocket)).resolves.toBe(true);
     await vi.waitFor(() => expect(publishBinding).toHaveBeenCalledTimes(2));
 
     expect(publishBinding.mock.calls[0]?.[0]).toBe(firstSocket);
     expect(publishBinding.mock.calls[1]?.[0]).toBe(replacementSocket);
     expect(publishBinding.mock.calls[1]?.[1].binding.revision).toBe(1);
     expect(publishBinding.mock.calls[1]?.[1].binding.address_leases[0].address).toContain('/tcp/444/');
+    expect(transport.getPublishedBinding()).toEqual(publishBinding.mock.calls[1]?.[1]);
     expect(node.start).toHaveBeenCalledOnce();
     expect(node.stop).not.toHaveBeenCalled();
+    await transport.stop();
+  });
+
+  it('does not retain a binding when publication returns a different revision', async () => {
+    const relayPeerId = peerIdFromPrivateKey(await generateKeyPair('Ed25519')).toString();
+    let transport!: BrowserLibp2pTransport;
+    const node = fakeNode(() => {
+      const peerId = transport.localPeerId;
+      return peerId
+        ? [multiaddr(`/dns4/relay.example.net/tcp/443/tls/ws/p2p/${relayPeerId}/p2p-circuit/webrtc/p2p/${peerId}`)]
+        : [];
+    });
+    const publishBinding = vi.fn(async () => 1);
+    transport = new BrowserLibp2pTransport(await makeIdentity(), {
+      relayMultiaddr: `/dns4/relay.example.net/tcp/443/tls/ws/p2p/${relayPeerId}`,
+      createNode: async () => node as never,
+      publishBinding
+    });
+
+    await expect(transport.start({ readyState: 1 } as WebSocket))
+      .rejects.toThrow('unexpected revision');
+    expect(transport.getPublishedBinding()).toBeNull();
+    await transport.stop();
+  });
+
+  it('returns null after the retained binding expires', async () => {
+    const identity = await makeIdentity();
+    const relayPeerId = peerIdFromPrivateKey(await generateKeyPair('Ed25519')).toString();
+    let transport!: BrowserLibp2pTransport;
+    const node = fakeNode(() => {
+      const peerId = transport.localPeerId;
+      return peerId
+        ? [multiaddr(`/dns4/relay.example.net/tcp/443/tls/ws/p2p/${relayPeerId}/p2p-circuit/webrtc/p2p/${peerId}`)]
+        : [];
+    });
+    transport = new BrowserLibp2pTransport(identity, {
+      relayMultiaddr: `/dns4/relay.example.net/tcp/443/tls/ws/p2p/${relayPeerId}`,
+      createNode: async () => node as never,
+      publishBinding: async (_socket, record) => record.binding.revision
+    });
+    await transport.start({ readyState: 1 } as WebSocket);
+    const currentTime = Date.now();
+    vi.spyOn(Date, 'now').mockReturnValue(currentTime + 25 * 60 * 60 * 1000);
+
+    expect(transport.getPublishedBinding()).toBeNull();
     await transport.stop();
   });
 

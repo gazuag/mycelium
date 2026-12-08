@@ -4,7 +4,7 @@ import { PeerConnectionManager } from './webrtc';
 
 export class PeerConnectionObjectTransport implements ObjectTransport {
   private readonly getManagers: () => Record<string, PeerConnectionManager>;
-  private readonly handlers = new Set<(peerId: string, packet: ObjectPacket) => void>();
+  private readonly handlers = new Set<(peerId: string, packet: ObjectPacket, sourceManager?: object) => void>();
 
   constructor(getManagers: () => Record<string, PeerConnectionManager>) {
     this.getManagers = getManagers;
@@ -28,13 +28,13 @@ export class PeerConnectionObjectTransport implements ObjectTransport {
     }
   }
 
-  onPacket(handler: (peerId: string, packet: ObjectPacket) => void): () => void {
+  onPacket(handler: (peerId: string, packet: ObjectPacket, sourceManager?: object) => void): () => void {
     this.handlers.add(handler);
     return () => this.handlers.delete(handler);
   }
 
-  handlePacket(peerId: string, packet: unknown): void {
-    if (!isMyceliumPacket(packet) || !['OBJECT_STORE', 'OBJECT_BATCH', 'FIND', 'FIND_RESPONSE'].includes(packet.type)) return;
-    this.handlers.forEach((handler) => handler(peerId, packet as MyceliumPacket & ObjectPacket));
+  handlePacket(peerId: string, packet: unknown, sourceManager?: object): void {
+    if (!isMyceliumPacket(packet) || !['OBJECT_STORE', 'OBJECT_BATCH', 'DM_DELIVERY_ACK', 'FIND', 'FIND_RESPONSE'].includes(packet.type)) return;
+    this.handlers.forEach((handler) => handler(peerId, packet as MyceliumPacket & ObjectPacket, sourceManager));
   }
 }

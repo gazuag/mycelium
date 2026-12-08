@@ -2,8 +2,16 @@
 
 interface ImportMetaEnv {
   readonly VITE_E2E_TEST_API?: string;
+  readonly VITE_BOOTSTRAP_ENDPOINTS?: string;
+  readonly VITE_BOOTSTRAP_SEED_MIRRORS?: string;
+  readonly VITE_BOOTSTRAP_RELEASE_KEY_MANIFEST?: string;
+  readonly VITE_BOOTSTRAP_MINIMUM_RELEASE_MANIFEST_SEQUENCE?: string;
+  readonly VITE_BOOTSTRAP_MINIMUM_SEQUENCE?: string;
+  readonly VITE_BOOTSTRAP_PEER_INTRODUCTIONS_ENABLED?: string;
   readonly VITE_LIBP2P_RELAY_MULTIADDR?: string;
+  readonly VITE_LIBP2P_NETWORK_NAMESPACE?: string;
   readonly VITE_LIBP2P_RUNTIME_ENABLED?: string;
+  readonly VITE_LIBP2P_TEST_ADDRESS_POLICY?: 'local' | 'public';
 }
 
 interface MyceliumE2ETestAPI {
@@ -14,12 +22,23 @@ interface MyceliumE2ETestAPI {
     serverUseMode: 'server-assisted' | 'peer-only';
     activePeerAttemptIds: string[];
     followingPeerIds: string[];
-    contacts: Array<{ peerId: string; followed: boolean; follower: boolean }>;
+    contacts: Array<{ peerId: string; followed: boolean; follower: boolean; dmEncryptionKeyAvailable: boolean }>;
+    discoveryPostIds: string[];
+    localBootstrapBindingAvailable: boolean;
+    bootstrapCoordinatorReady: boolean;
+    bootstrapCandidateIds: string[];
+    localTransportPeerId: string | null;
     logs: string[];
   };
   connectPeer(peerId: string): Promise<void>;
   disconnectPeer(peerId: string): boolean;
+  getLocalBootstrapBinding(): unknown | null;
+  importBootstrapBinding(record: unknown): Promise<string>;
+  refreshBootstrap(): Promise<void>;
+  fetchP2PDiscovery(): Promise<void>;
   sendAuthenticatedProfile(peerId: string): Promise<void>;
+  sendDirectMessage(peerId: string, plaintext: string): Promise<{ status: string; queued: boolean; keyChanged: boolean }>;
+  readConversation(peerId: string): Promise<Array<{ status: string; text: string | null }>>;
   discoverConnectedPeerProfiles(): Promise<{
     discoveredPeerIds: string[];
     connectedPeerIds: string[];

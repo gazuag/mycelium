@@ -21,6 +21,7 @@ const vpsIp = process.env.VPS_PUBLIC_IP ?? '35.208.190.107'
 const testNamespace = 'mycelium:libp2p-vps-e2e'
 const allowedSourceIp = process.env.VPS_ALLOWED_SOURCE_IP ?? '82.209.182.48'
 const udpPort = Number(process.env.VPS_UDP_PORT ?? 43091)
+const relayMultiaddr = process.env.VPS_TEST_RELAY_MULTIADDR?.trim() ?? ''
 const remoteRoot = '$HOME/mycelium-shared-networking-poc-vps'
 const remoteNode = '$HOME/.local/opt/node-v22.23.5-linux-x64/bin/node'
 const runId = `mycelium-app-${Date.now()}`
@@ -40,6 +41,8 @@ let browser = null
 let page = null
 let context = null
 let discoverySocket = null
+let discoveryTunnel = null
+let appTunnel = null
 
 function attachLines(child, label) {
   child.lines = []
@@ -166,6 +169,25 @@ async function stopRemotePeer() {
   peerPid = null
 }
 
+async function crashRemotePeer() {
+  if (peerPid == null) throw new Error('VPS peer is not tracked as running')
+  const args = remote(`ps -p ${peerPid} -o args= 2>/dev/null || true`, true).stdout
+  if (!args.includes(remoteScript.split('/').at(-1))) {
+    throw new Error('Refusing to crash a VPS process that is not the isolated Mycelium test peer')
+  }
+  remote(`kill -KILL ${peerPid}`)
+  const deadline = Date.now() + 10_000
+  while (Date.now() < deadline) {
+    const state = remote(`ps -p ${peerPid} -o stat= 2>/dev/null || true`, true).stdout.trim()
+    if (!state || state.startsWith('Z')) {
+      peerPid = null
+      return
+    }
+    await new Promise(resolvePromise => setTimeout(resolvePromise, 200))
+  }
+  throw new Error('VPS test peer did not exit after SIGKILL')
+}
+
 async function freePort() {
   const server = createServer()
   await new Promise((resolveListen, reject) => {
@@ -199,6 +221,40 @@ async function startDiscovery(temp, signalPort) {
   attachLines(child, 'discovery')
   await waitLine(child, line => line.includes('Secure server started on wss://'), 20_000, 'isolated discovery server')
   return child
+}
+
+async function startCloudflaredTunnel(originUrl, label, options = {}) {
+  const args = ['tunnel', '--url', originUrl]
+  if (options.noTlsVerify) args.push('--no-tls-verify')
+  if (options.hostHeader) args.push('--http-host-header', options.hostHeader)
+  const child = spawn(cloudflaredBin, args, {
+    stdio: ['ignore', 'pipe', 'pipe']
+  })
+  attachLines(child, label)
+  try {
+    const line = await waitLine(child, value => /https:\/\/[a-z0-9-]+\.trycloudflare\.com/.test(value), 60_000, label)
+    const url = line.match(/https:\/\/[a-z0-9-]+\.trycloudflare\.com/)?.[0]
+    if (!url) throw new Error(label + ' did not report a quick-tunnel URL')
+    await waitLine(child, value => value.includes('Registered tunnel connection'), 60_000, label + ' edge connection')
+    let lastFailure = 'DNS or edge is not ready'
+    for (let attempt = 0; attempt < 20; attempt += 1) {
+      try {
+        const response = await fetch(url, { signal: AbortSignal.timeout(5_000) })
+        if (response.status < 500) {
+          console.log(label + ' public endpoint ready (HTTP ' + response.status + ')')
+          return { child, url }
+        }
+        lastFailure = 'HTTP ' + response.status
+      } catch (error) {
+        lastFailure = error instanceof Error ? error.message : String(error)
+      }
+      await new Promise(resolvePromise => setTimeout(resolvePromise, 2_000))
+    }
+    throw new Error(label + ' public endpoint did not become reachable: ' + lastFailure)
+  } catch (error) {
+    await stop(child)
+    throw error
+  }
 }
 
 async function openDiscoverySocket(url) {
@@ -304,6 +360,22 @@ async function findStoredObject(targetPage, fingerprint, objectId) {
   await waitRemoteLog(new RegExp('FIND_RESPONSE_SENT objectId=' + objectId + ' found=true'), 20_000)
 }
 
+async function sendInvalidObjectAndWaitForRejection(targetPage, peerFingerprint, content) {
+  const objectId = await targetPage.evaluate(value => window.__MYCELIUM_E2E__.createLocalTestPost(value), content)
+  await targetPage.evaluate(({ objectId, peerId }) =>
+    window.__MYCELIUM_E2E__.sendInvalidObject(objectId, peerId), { objectId, peerId: peerFingerprint })
+  await waitRemoteLog(/OBJECT_REJECTED peer=/, 20_000)
+  return objectId
+}
+
+async function assertObjectAbsentFromPeer(targetPage, peerFingerprint, objectId) {
+  await targetPage.evaluate(id => window.__MYCELIUM_E2E__.deleteObject(id), objectId)
+  const result = await targetPage.evaluate(({ objectId, peerId }) =>
+    window.__MYCELIUM_E2E__.findObject(objectId, peerId), { objectId, peerId: peerFingerprint })
+  assert.equal(result.found, false, 'VPS peer returned an object with an invalid object signature')
+  await waitRemoteLog(new RegExp('FIND_RESPONSE_SENT objectId=' + objectId + ' found=false'), 20_000)
+}
+
 async function sendAndFind(targetPage, fingerprint, content) {
   const objectId = await targetPage.evaluate(value => window.__MYCELIUM_E2E__.createLocalTestPost(value), content)
   await targetPage.evaluate(({ objectId, peerId }) => window.__MYCELIUM_E2E__.sendObject(objectId, peerId), {
@@ -331,6 +403,8 @@ const signalPort = await freePort()
 const webPort = await freePort()
 const discoveryUrl = `wss://localhost:${signalPort}`
 const headed = process.argv.includes('--headed')
+const mobile = process.argv.includes('--mobile')
+const cloudflaredBin = process.env.CLOUDFLARED_BIN ?? 'cloudflared'
 let browserPeerId = null
 let browserTransportPeerId = null
 
@@ -357,7 +431,60 @@ try {
   discovery = await startDiscovery(temp, signalPort)
   discoverySocket = await openDiscoverySocket(discoveryUrl)
   await startRemotePeer()
+  const originalVpsIdentity = {
+    fingerprint: peerFingerprint,
+    publicKey: peerBinding.binding.mycelium_public_key,
+    peerId,
+    bindingRevision: peerBinding.binding.revision
+  }
   await publishRemotePeer(peerBinding)
+
+  if (mobile) {
+    discoveryTunnel = await startCloudflaredTunnel(
+      'https://127.0.0.1:' + signalPort,
+      'discovery-cloudflared',
+      { noTlsVerify: true, hostHeader: 'localhost:' + signalPort }
+    )
+    const discoverySignalUrl = discoveryTunnel.url.replace(/^https:/, 'wss:')
+    const buildEnv = {
+      ...process.env,
+      VITE_SIGNAL_SERVER_URL: discoverySignalUrl,
+      VITE_EXTRA_SIGNAL_ORIGIN: discoverySignalUrl,
+      VITE_LIBP2P_RUNTIME_ENABLED: 'true',
+      VITE_LIBP2P_NETWORK_NAMESPACE: testNamespace,
+      VITE_LIBP2P_RELAY_MULTIADDR: relayMultiaddr
+    }
+    const build = spawnSync('npm', ['run', 'build'], {
+      cwd: root,
+      env: buildEnv,
+      encoding: 'utf8',
+      stdio: 'inherit',
+      timeout: 180_000
+    })
+    if (build.error) throw build.error
+    if (build.status !== 0) throw new Error('Mobile test production build failed with status ' + build.status)
+
+    web = spawn(vite, ['preview', '--host', '127.0.0.1', '--port', String(webPort), '--strictPort'], {
+      cwd: root,
+      env: buildEnv,
+      stdio: ['ignore', 'pipe', 'inherit']
+    })
+    attachLines(web, 'vite-preview')
+    await waitLine(web, line => line.includes('http://127.0.0.1:' + webPort + '/'), 20_000, 'Vite preview server')
+    appTunnel = await startCloudflaredTunnel(
+      'http://127.0.0.1:' + webPort,
+      'app-cloudflared',
+      { hostHeader: 'localhost:' + webPort }
+    )
+    console.log('MOBILE_TEST_APP_URL=' + appTunnel.url)
+    console.log('MOBILE_TEST_DISCOVERY_URL=' + discoverySignalUrl)
+    console.log('MOBILE_TEST_PEER=' + peerFingerprint + ' / ' + peerId)
+    console.log('Open the app URL on your phone(s). Use the same Wi-Fi as this Mac so the temporary VPS UDP rule covers them.')
+    console.log('The app uses the isolated libp2p test namespace and has no relay configured. The quick-tunnel URL is temporary; share it only with your test devices.')
+    console.log('Press Enter in this terminal when finished testing.')
+    process.stdin.resume()
+    await once(process.stdin, 'data')
+  } else {
 
   web = spawn(vite, ['--host', '127.0.0.1', '--port', String(webPort), '--strictPort'], {
     cwd: root,
@@ -365,9 +492,10 @@ try {
       ...process.env,
       PATH: `${dirname(process.execPath)}:${process.env.PATH ?? ''}`,
       VITE_SIGNAL_SERVER_URL: discoveryUrl,
-      VITE_LIBP2P_RELAY_MULTIADDR: '',
+      VITE_LIBP2P_RELAY_MULTIADDR: relayMultiaddr,
       VITE_LIBP2P_NETWORK_NAMESPACE: testNamespace,
       VITE_LIBP2P_RUNTIME_ENABLED: 'true',
+      VITE_LIBP2P_TEST_ADDRESS_POLICY: 'public',
       VITE_E2E_TEST_API: 'true'
     },
     stdio: ['ignore', 'pipe', 'inherit']
@@ -399,12 +527,14 @@ try {
   await waitForPeerConnection(page, peerFingerprint)
   let state = await page.evaluate(() => window.__MYCELIUM_E2E__.state())
   const directOnly = state.logs.some(line => line.includes('direct-dial-only mode'))
+  const localBindingReady = state.logs.some(line => line.includes('running with a signed local binding'))
+    || directOnly
   const runtimeStarts = state.logs.filter(line => line.includes('Starting additive browser libp2p transport runtime')).length
   const legacyFallback = state.logs.some(line => line.includes('falling back to WebRTC'))
-  if (!directOnly || runtimeStarts !== 1 || legacyFallback) {
-    throw new Error(`Unexpected direct-only app state: ${JSON.stringify({ directOnly, runtimeStarts, legacyFallback })}`)
+  if (!localBindingReady || runtimeStarts !== 1 || legacyFallback) {
+    throw new Error(`Unexpected browser libp2p app state: ${JSON.stringify({ directOnly, localBindingReady, runtimeStarts, legacyFallback })}`)
   }
-  browserTransportPeerId = state.logs.map(line => line.match(/Browser libp2p node (\S+) is running in direct-dial-only mode/)?.[1])
+  browserTransportPeerId = state.logs.map(line => line.match(/Browser libp2p node (\S+) is running(?: in direct-dial-only mode| with a signed local binding)/)?.[1])
     .find(Boolean) ?? null
   if (!browserTransportPeerId) throw new Error('Could not read the browser transport Peer ID from app diagnostics')
 
@@ -417,30 +547,54 @@ try {
   }
 
   const firstObjectId = await sendAndFind(page, peerFingerprint, 'real internet libp2p VPS object round trip')
+  const rejectedObjectId = await sendInvalidObjectAndWaitForRejection(
+    page, peerFingerprint, 'real internet libp2p VPS invalid-signature rejection'
+  )
   await page.reload({ waitUntil: 'domcontentloaded' })
   const reloadedPeerId = await waitForApp(page, 'browser-reloaded')
   assert.equal(reloadedPeerId, browserPeerId, 'Browser Mycelium identity changed after reload')
   await waitForPeerConnection(page, peerFingerprint)
   const afterReload = await page.evaluate(() => window.__MYCELIUM_E2E__.state())
   const afterReloadTransportPeerId = afterReload.logs
-    .map(line => line.match(/Browser libp2p node (\S+) is running in direct-dial-only mode/)?.[1])
+    .map(line => line.match(/Browser libp2p node (\S+) is running(?: in direct-dial-only mode| with a signed local binding)/)?.[1])
     .find(Boolean) ?? null
   assert.equal(afterReloadTransportPeerId, browserTransportPeerId, 'Browser transport Peer ID changed after reload')
+  await assertObjectAbsentFromPeer(page, peerFingerprint, rejectedObjectId)
   const secondObjectId = await sendAndFind(page, peerFingerprint, 'real internet libp2p VPS post-reload round trip')
 
   await stopRemotePeer()
   await page.waitForFunction(peer => !window.__MYCELIUM_E2E__.state().connectedPeers.includes(peer), peerFingerprint, { timeout: 30_000 })
   await startRemotePeer()
-  assert.equal(peerFingerprint, peerBinding.binding.mycelium_fingerprint)
-  assert.equal(peerId, peerBinding.binding.peer_id)
+  assert.equal(peerFingerprint, originalVpsIdentity.fingerprint, 'VPS Mycelium identity changed after graceful restart')
+  assert.equal(peerBinding.binding.mycelium_public_key, originalVpsIdentity.publicKey, 'VPS Mycelium public key changed after graceful restart')
+  assert.equal(peerId, originalVpsIdentity.peerId, 'VPS transport Peer ID changed after graceful restart')
+  assert.ok(peerBinding.binding.revision > originalVpsIdentity.bindingRevision, 'VPS binding revision did not advance after graceful restart')
+  const gracefulRestartBindingRevision = peerBinding.binding.revision
   await publishRemotePeer(peerBinding)
   await page.reload({ waitUntil: 'domcontentloaded' })
   const afterVpsRestartPeerId = await waitForApp(page, 'browser-after-vps-restart')
   assert.equal(afterVpsRestartPeerId, browserPeerId, 'Browser identity changed after VPS restart')
   await waitForPeerConnection(page, peerFingerprint)
-  assert.ok(peerObjectCount >= 2, 'Peer did not reload its previously stored objects after restart')
+  assert.ok(peerObjectCount >= 2, 'Peer did not reload its previously stored objects after graceful restart')
   await findStoredObject(page, peerFingerprint, firstObjectId)
-  const thirdObjectId = await sendAndFind(page, peerFingerprint, 'real internet libp2p VPS restart recovery round trip')
+  const thirdObjectId = await sendAndFind(page, peerFingerprint, 'real internet libp2p VPS graceful restart recovery round trip')
+
+  await crashRemotePeer()
+  await page.waitForFunction(peer => !window.__MYCELIUM_E2E__.state().connectedPeers.includes(peer), peerFingerprint, { timeout: 30_000 })
+  await startRemotePeer()
+  assert.equal(peerFingerprint, originalVpsIdentity.fingerprint, 'VPS Mycelium identity changed after abrupt crash')
+  assert.equal(peerBinding.binding.mycelium_public_key, originalVpsIdentity.publicKey, 'VPS Mycelium public key changed after abrupt crash')
+  assert.equal(peerId, originalVpsIdentity.peerId, 'VPS transport Peer ID changed after abrupt crash')
+  assert.ok(peerBinding.binding.revision > gracefulRestartBindingRevision, 'VPS binding revision did not advance after abrupt crash')
+  await publishRemotePeer(peerBinding)
+  await page.reload({ waitUntil: 'domcontentloaded' })
+  const afterAbruptRestartPeerId = await waitForApp(page, 'browser-after-vps-crash')
+  assert.equal(afterAbruptRestartPeerId, browserPeerId, 'Browser identity changed after abrupt VPS crash')
+  await waitForPeerConnection(page, peerFingerprint)
+  assert.ok(peerObjectCount >= 3, 'Peer did not reload all previously stored objects after abrupt crash')
+  await findStoredObject(page, peerFingerprint, firstObjectId)
+  await findStoredObject(page, peerFingerprint, thirdObjectId)
+  const fourthObjectId = await sendAndFind(page, peerFingerprint, 'real internet libp2p VPS abrupt crash recovery round trip')
 
   state = await page.evaluate(() => window.__MYCELIUM_E2E__.state())
   const finalLegacyFallback = state.logs.some(line => line.includes('falling back to WebRTC'))
@@ -457,12 +611,15 @@ try {
     directIceCandidatePair: directCandidatePair,
     profileAuthenticatedByVps: true,
     sessionOpenedByVps: true,
-    objectIds: [firstObjectId, secondObjectId, thirdObjectId],
+    objectIds: [firstObjectId, rejectedObjectId, secondObjectId, thirdObjectId, fourthObjectId],
+    invalidObjectSignatureRejected: true,
     browserReloadRecovery: true,
-    vpsRestartRecovery: true,
-    persistedObjectsAfterRestart: true,
+    gracefulVpsRestartIdentityContinuity: true,
+    abruptVpsCrashIdentityContinuity: true,
+    abruptCrashObjectPersistence: true,
     legacyFallback: false,
-    relayConfigured: false,
+    relayConfigured: Boolean(relayMultiaddr),
+    relayUsedForApplicationConnection: directCandidatePair.remoteCandidateType === 'relay',
     productionServicesUsed: false
   }))
 
@@ -470,6 +627,7 @@ try {
     console.log('The browser app is open. Press Enter here to stop the isolated test.')
     process.stdin.resume()
     await once(process.stdin, 'data')
+  }
   }
 } catch (error) {
   if (page) {
@@ -480,6 +638,8 @@ try {
   throw error
 } finally {
   await stopRemotePeer().catch(error => console.error('VPS peer cleanup failed:', error.message))
+  await stop(appTunnel?.child)
+  await stop(discoveryTunnel?.child)
   discoverySocket?.socket.close()
   await context?.close().catch(() => {})
   await browser?.close().catch(() => {})

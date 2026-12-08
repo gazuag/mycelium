@@ -115,8 +115,13 @@ async def main():
         binding_address = address.replace("/ip4/127.0.0.1/", "/ip4/8.8.8.8/")
         record = create_signed_record(
             identity, namespace="mycelium:mainnet", peer_id=node.libp2p_peer_id,
-            addresses=[binding_address], revision=0,
+            addresses=[binding_address], revision=1,
         )
+        node.libp2p_local_binding = record
+        serialized_binding = json.dumps(record, separators=(",", ":"), allow_nan=False)
+        store.set_setting("libp2p_local_binding", serialized_binding)
+        store.set_setting("libp2p_local_binding_revision", "1")
+        store.set_setting("libp2p_binding_revision", "1")
         request_id = str(uuid.uuid4())
         future = asyncio.get_running_loop().create_future()
         node._transport_binding_publish_requests[request_id] = future
@@ -131,47 +136,113 @@ async def main():
         print("READY " + json.dumps({
             "fingerprint": identity.node_id, "peerId": node.libp2p_peer_id,
             "address": address, "bindingAddress": binding_address, "revision": revision,
+            "record": record,
         }), flush=True)
 
         command = await asyncio.to_thread(sys.stdin.readline)
         parts = command.strip().split()
-        if len(parts) != 2 or parts[0] != "LOOKUP":
-            raise ValueError("Expected LOOKUP <browser fingerprint>")
-        browser_fingerprint = parts[1]
-        await node.get_transport_bindings("mycelium:mainnet", fingerprint=browser_fingerprint)
-        browser_addresses = await node._load_libp2p_addresses(browser_fingerprint)
-        mapped = {
-            peer_id: node._resolve_libp2p_peer(peer_id)
-            for peer_id, (fingerprint, _) in node.libp2p_transport_peers.items()
-            if fingerprint == browser_fingerprint
-        }
-        print("MAPPED " + json.dumps({
-            "fingerprint": browser_fingerprint,
-            "peerMappings": mapped,
-            "pythonCanDialBrowser": bool(browser_addresses),
-            "pythonDialableAddressCount": len(browser_addresses),
-        }), flush=True)
-
-        for attempt in (1, 2):
-            authenticated_peer = await asyncio.wait_for(authenticated.get(), timeout=60)
-            result = {
-                "attempt": attempt,
-                "fingerprint": authenticated_peer,
-                "publicKeyAuthenticated": authenticated_peer == browser_fingerprint
-                and browser_fingerprint in node.authenticated
-                and isinstance(node.remote_keys.get(browser_fingerprint), str),
+        if len(parts) == 3 and parts[0] == "BOOTSTRAP":
+            bootstrap_url, browser_fingerprint = parts[1:]
+            # The discovery service is deliberately stopped before this command.
+            # Remove its closed socket so address lookup cannot fall back to it.
+            node.signalling = None
+            if reader is not None:
+                reader.cancel()
+                await asyncio.gather(reader, return_exceptions=True)
+                reader = None
+            if socket is not None:
+                await socket.close()
+                socket = None
+            node.bootstrap_endpoints = (bootstrap_url,)
+            await node._refresh_bootstrap_records()
+            cached_records = node._load_bootstrap_cache()
+            browser_addresses = await node._load_libp2p_addresses(browser_fingerprint)
+            mapped = {
+                peer_id: node._resolve_libp2p_peer(peer_id)
+                for peer_id, (fingerprint, _) in node.libp2p_transport_peers.items()
+                if fingerprint == browser_fingerprint
             }
-            print("AUTHENTICATED " + json.dumps(result), flush=True)
-            if attempt == 1:
-                deadline = asyncio.get_running_loop().time() + 60
-                while asyncio.get_running_loop().time() < deadline:
-                    link = node.links.get(browser_fingerprint)
-                    if link is None or link.closed:
-                        break
-                    await asyncio.sleep(0.05)
-                else:
-                    raise TimeoutError("Python did not observe the first browser session closing")
-                print("CLOSED " + json.dumps({"fingerprint": browser_fingerprint}), flush=True)
+            print("BOOTSTRAP_MAPPED " + json.dumps({
+                "fingerprint": browser_fingerprint,
+                "peerMappings": mapped,
+                "bootstrapCandidate": browser_fingerprint in node.bootstrap_peer_ids,
+                "cachedRecordCount": len(cached_records),
+                "pythonCanDialBrowser": bool(browser_addresses),
+                "pythonDialableAddressCount": len(browser_addresses),
+            }), flush=True)
+        elif len(parts) == 2 and parts[0] == "LOOKUP":
+            browser_fingerprint = parts[1]
+            await node.get_transport_bindings("mycelium:mainnet", fingerprint=browser_fingerprint)
+            browser_addresses = await node._load_libp2p_addresses(browser_fingerprint)
+            mapped = {
+                peer_id: node._resolve_libp2p_peer(peer_id)
+                for peer_id, (fingerprint, _) in node.libp2p_transport_peers.items()
+                if fingerprint == browser_fingerprint
+            }
+            print("MAPPED " + json.dumps({
+                "fingerprint": browser_fingerprint,
+                "peerMappings": mapped,
+                "pythonCanDialBrowser": bool(browser_addresses),
+                "pythonDialableAddressCount": len(browser_addresses),
+            }), flush=True)
+        else:
+            raise ValueError("Expected BOOTSTRAP <HTTPS source> <browser fingerprint> or LOOKUP <browser fingerprint>")
+
+        authenticated_peer = await asyncio.wait_for(authenticated.get(), timeout=60)
+        browser_peer_id = next((transport_peer_id for transport_peer_id, (fingerprint, _) in node.libp2p_transport_peers.items() if fingerprint == browser_fingerprint), None)
+        if browser_peer_id is None:
+            raise RuntimeError("no authenticated transport Peer ID mapping for browser")
+
+        async def open_python_initiated_identify_streams():
+            import trio
+            from libp2p.identity.identify import ID as IDENTIFY_PROTOCOL
+            from libp2p.identity.identify.identify import parse_identify_response
+            from libp2p.peer.id import ID as TransportPeerID
+
+            results = []
+            for _ in range(10):
+                stream = await node.libp2p_transport._host.new_stream(
+                    TransportPeerID.from_string(browser_peer_id), [IDENTIFY_PROTOCOL]
+                )
+                try:
+                    with trio.fail_after(10):
+                        payload = await stream.read(64 * 1024)
+                    identify = parse_identify_response(payload)
+                    if not identify.public_key:
+                        raise RuntimeError("browser Identify response omitted public key")
+                    results.append({"bytes": len(payload), "protocolCount": len(identify.protocols)})
+                finally:
+                    await stream.close()
+            return results
+
+        identify_results = await node.libp2p_transport._submit(
+            open_python_initiated_identify_streams, timeout=120
+        )
+        print("PYTHON_IDENTIFY_STREAM_RESULT " + json.dumps({
+            "ok": len(identify_results) == 10,
+            "attempts": identify_results,
+        }, separators=(",", ":")), flush=True)
+        result = {
+            "attempt": 1,
+            "fingerprint": authenticated_peer,
+            "publicKeyAuthenticated": authenticated_peer == browser_fingerprint
+            and browser_fingerprint in node.authenticated
+            and isinstance(node.remote_keys.get(browser_fingerprint), str),
+        }
+        print("AUTHENTICATED " + json.dumps(result), flush=True)
+        deadline = asyncio.get_running_loop().time() + 60
+        while asyncio.get_running_loop().time() < deadline:
+            link = node.links.get(browser_fingerprint)
+            if link is None or link.closed:
+                break
+            await asyncio.sleep(0.05)
+        else:
+            raise TimeoutError("Python did not observe the browser session closing")
+        print("CLOSED " + json.dumps({"fingerprint": browser_fingerprint}), flush=True)
+        stop_command = await asyncio.to_thread(sys.stdin.readline)
+        if stop_command.strip() != "STOP":
+            raise ValueError("Expected STOP after the browser session closed")
+        print("STOPPING", flush=True)
     finally:
         node.signalling = None
         if reader is not None:

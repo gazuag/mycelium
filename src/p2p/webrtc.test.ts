@@ -1,8 +1,18 @@
 import { describe, expect, it, vi, beforeEach } from 'vitest';
+import { webcrypto } from 'node:crypto';
 import type { DistributedObject, FeedCursor, FeedPageMetadata, ObjectPacket } from '../object-layer/types';
 import type { PeerSignalMessage } from './signalling';
 import type { PeerMetadata } from '../types';
-import type { MyceliumPacket, PacketSigner } from './protocol';
+import { canonicalize, type MyceliumPacket, type PacketSigner } from './protocol';
+import {
+  deriveFingerprint,
+  exportPrivateKey,
+  exportPublicKey,
+  generateIdentityKeyPair,
+  signString,
+  verifySignedString
+} from '../crypto/identity';
+import { authenticateProfileMetadataWithDiagnostics } from './profile-auth';
 import {
   configureIceServers,
   PeerConnectionManager,
@@ -10,6 +20,8 @@ import {
 } from './webrtc';
 import { closeAndRemovePeerManager } from './peer-manager-registry';
 import { FALLBACK_ICE_SERVERS } from '../services/metered-turn';
+
+Object.defineProperty(globalThis, 'crypto', { value: webcrypto, configurable: true });
 
 class FakeDataChannel {
   readonly label = 'chat';
@@ -25,6 +37,7 @@ class FakeDataChannel {
   });
 
   activate() {
+    if (this.readyState === 'open') return;
     this.readyState = 'open';
     this.onopen?.();
   }
@@ -129,6 +142,7 @@ function createManager(options: {
   onObject?: (peerId: string, object: DistributedObject) => void;
   onObjectsBatch?: (peerId: string, objects: DistributedObject[], page?: FeedPageMetadata) => void;
   onObjectPacket?: (peerId: string, packet: ObjectPacket) => void;
+  onPeerIntroductionsPacket?: (peerId: string, packet: MyceliumPacket) => void;
 } = {}) {
   return new PeerConnectionManager(
     options.localId ?? 'peer-a',
@@ -150,7 +164,10 @@ function createManager(options: {
     options.onObjectPacket,
     options.onIdentityProfileRequest,
     options.onIdentityProfileResponse,
-    { externalTransport: options.externalTransport }
+    {
+      externalTransport: options.externalTransport,
+      onPeerIntroductionsPacket: options.onPeerIntroductionsPacket
+    }
   );
 }
 
@@ -192,6 +209,79 @@ function receivePacket(channel: FakeDataChannel, packet: MyceliumPacket) {
 }
 
 describe('external peer data-channel mode', () => {
+  it('initializes an external channel that is already open before the manager attaches', async () => {
+    const manager = createManager({ externalTransport: true });
+    const channel = new FakeDataChannel(700);
+    channel.readyState = 'open';
+
+    manager.attachExternalDataChannel('peer-b', channel);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    expect(channel.send).toHaveBeenCalled();
+    const sentTypes = channel.send.mock.calls
+      .map(([value]) => JSON.parse(String(value)).type);
+    expect(sentTypes).toContain('HELLO');
+    expect(sentTypes).toContain('PROFILE_REQUEST');
+  });
+
+  it('dispatches peer-introduction request and response packets to the external-session handler', () => {
+    const received: MyceliumPacket[] = [];
+    const manager = createManager({
+      externalTransport: true,
+      onPeerIntroductionsPacket: (_peerId, packet) => received.push(packet)
+    });
+    const channel = new FakeDataChannel(699);
+    manager.attachExternalDataChannel('peer-b', channel);
+    for (const type of ['PEER_INTRODUCTIONS_REQUEST', 'PEER_INTRODUCTIONS_RESPONSE'] as const) {
+      receivePacket(channel, {
+        ...helloPacket({ request_id: 'a'.repeat(32) }),
+        id: `intro-${type}`,
+        type,
+        timestamp: new Date().toISOString()
+      });
+    }
+
+    expect(received.map((packet) => packet.type)).toEqual([
+      'PEER_INTRODUCTIONS_REQUEST',
+      'PEER_INTRODUCTIONS_RESPONSE'
+    ]);
+  });
+
+  it('refuses to send unsigned or oversized peer-introduction packets', async () => {
+    const manager = createManager({
+      externalTransport: true,
+      packetSigner: async () => 'unsigned-v1'
+    });
+    const channel = new FakeDataChannel(698);
+    manager.attachExternalDataChannel('peer-b', channel);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    channel.send.mockClear();
+    const payload = {
+      schema_version: 1,
+      request_id: 'a'.repeat(32),
+      expires_at: new Date(Date.now() + 60_000).toISOString()
+    };
+
+    await expect(manager.sendPeerIntroductionsPacket('PEER_INTRODUCTIONS_REQUEST', payload))
+      .rejects.toThrow('must be signed');
+    expect(channel.send).not.toHaveBeenCalled();
+
+    const signedManager = createManager({
+      externalTransport: true,
+      packetSigner: async () => 'signature'
+    });
+    const signedChannel = new FakeDataChannel(697);
+    signedManager.attachExternalDataChannel('peer-b', signedChannel);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    signedChannel.send.mockClear();
+    await expect(signedManager.sendPeerIntroductionsPacket('PEER_INTRODUCTIONS_RESPONSE', {
+      ...payload,
+      records: [],
+      padding: 'x'.repeat(33 * 1024)
+    })).rejects.toThrow('size limit');
+    expect(signedChannel.send).not.toHaveBeenCalled();
+  });
+
   it('routes all object packet types through an external transport without creating an RTCPeerConnection', () => {
     const receivedObjects: DistributedObject[] = [];
     const receivedBatches: DistributedObject[][] = [];
@@ -396,6 +486,50 @@ describe('PROFILE_UPDATE metadata forwarding', () => {
       signature: 'test-signature'
     });
     manager.closeConnection();
+  });
+
+  it('sends only a signed public-key and sequence authentication profile to external peers', async () => {
+    const keys = await generateIdentityKeyPair();
+    const publicKey = await exportPublicKey(keys.publicKey);
+    const privateKey = await exportPrivateKey(keys.privateKey);
+    const peerId = await deriveFingerprint(publicKey);
+    const packetSigner: PacketSigner = (packet) => signString(privateKey, canonicalize(packet));
+    const manager = createManager({ localId: peerId, externalTransport: true, packetSigner });
+    const channel = new FakeDataChannel(700);
+    manager.attachExternalDataChannel('peer-b', channel);
+
+    await manager.sendAuthenticationProfile(publicKey, 17);
+
+    const sentPacket = JSON.parse(
+      channel.send.mock.calls[channel.send.mock.calls.length - 1]?.[0] as string
+    ) as MyceliumPacket;
+    expect(sentPacket).toMatchObject({
+      type: 'PROFILE_UPDATE',
+      sender: peerId,
+      recipient: 'peer-b',
+      payload: { profile: { publicKey, sequence: 17 } }
+    });
+    expect(sentPacket.payload.profile).toEqual({ publicKey, sequence: 17 });
+    const { signature, ...unsignedPacket } = sentPacket;
+    await expect(verifySignedString(publicKey, canonicalize(unsignedPacket), signature)).resolves.toBe(true);
+    await expect(authenticateProfileMetadataWithDiagnostics(peerId, sentPacket))
+      .resolves.toMatchObject({ metadata: { publicKey, sequence: 17 } });
+    manager.closeConnection();
+  });
+
+  it('does not allow authentication profiles on legacy managers or disconnected external sessions', async () => {
+    const legacyManager = createManager({ packetSigner: async () => 'signature' });
+    await expect(legacyManager.sendAuthenticationProfile('public-key', 1))
+      .rejects.toThrow('external transport mode');
+
+    const externalManager = createManager({
+      externalTransport: true,
+      packetSigner: async () => 'signature'
+    });
+    await expect(externalManager.sendAuthenticationProfile('public-key', 1))
+      .rejects.toThrow('Peer is unavailable');
+    legacyManager.closeConnection();
+    externalManager.closeConnection();
   });
 
   it('allows clearing ICE servers for host-only peers', () => {

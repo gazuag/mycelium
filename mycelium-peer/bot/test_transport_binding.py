@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import copy
 import json
 import tempfile
 import time
@@ -12,7 +13,14 @@ from unittest.mock import AsyncMock
 from .peer import PeerNode
 from .protocol import Identity
 from .store import PeerStore
-from .transport_binding import BindingCache, BindingError, PREFIX, _canonical, create_signed_record, verify_record
+from .transport_binding import (
+    BindingCache,
+    BindingError,
+    PREFIX,
+    _canonical,
+    create_signed_record,
+    verify_record,
+)
 
 NAMESPACE = "mycelium:testnet"
 
@@ -34,11 +42,18 @@ def signed_record(identity: Identity, peer_id: str, revision: int = 0, revoked: 
         "issued_at": timestamp(issued),
         "expires_at": timestamp(expires),
         "revoked": revoked,
-        "address_leases": [] if revoked else [{
-            "type": "multiaddr",
-            "address": f"/ip4/192.0.2.1/tcp/4001/p2p/{peer_id}",
-            "expires_at": timestamp(lease_expires),
-        }],
+        "address_leases": []
+        if revoked
+        else [
+            {
+                "type": "multiaddr",
+                "address": (
+                    f"/ip4/192.0.2.1/udp/41000/webrtc-direct/certhash/"
+                    f"uEiDGrRzwKcqCCi3SWug0XrsOlguVRtt73feASunzPuTR5A/p2p/{peer_id}"
+                ),
+                "expires_at": timestamp(lease_expires),
+            }
+        ],
     }
     return {
         "binding": binding,
@@ -72,33 +87,131 @@ class TransportBindingPeerTests(unittest.IsolatedAsyncioTestCase):
         self.store.close()
         self.temp.cleanup()
 
-    async def test_create_signed_record_matches_the_shared_transport_binding_contract(self):
+    async def test_create_signed_record_matches_the_shared_transport_binding_contract(
+        self,
+    ):
         record = create_signed_record(
             self.identity,
             namespace=NAMESPACE,
             peer_id="12D3KooWTestTransportPeer",
-            addresses=["/ip4/203.0.113.10/udp/41000/webrtc-direct/certhash/uEiTest/p2p/12D3KooWTestTransportPeer"],
+            addresses=[
+                "/ip4/203.0.113.10/udp/41000/webrtc-direct/certhash/"
+                "uEiDGrRzwKcqCCi3SWug0XrsOlguVRtt73feASunzPuTR5A/p2p/12D3KooWTestTransportPeer"
+            ],
             revision=0,
         )
         verified = verify_record(
-            record, namespace=NAMESPACE, fingerprint=self.identity.node_id,
+            record,
+            namespace=NAMESPACE,
+            fingerprint=self.identity.node_id,
             highest_revision=-1,
         )
         self.assertEqual(verified["binding"]["transport_key_type"], "libp2p-ed25519")
-        self.assertEqual(verified["binding"]["address_leases"][0]["address"], record["binding"]["address_leases"][0]["address"])
+        self.assertEqual(
+            verified["binding"]["address_leases"][0]["address"],
+            record["binding"]["address_leases"][0]["address"],
+        )
 
-    async def test_private_remote_webrtc_direct_address_is_not_selected_for_outbound_dial(self):
+    async def test_create_and_verify_apply_shared_address_policy(self):
+        peer_id = "12D3KooWTestTransportPeer"
+        private_address = (
+            f"/ip4/192.168.1.20/udp/41000/webrtc-direct/certhash/"
+            f"uEiDGrRzwKcqCCi3SWug0XrsOlguVRtt73feASunzPuTR5A/p2p/{peer_id}"
+        )
+        record = create_signed_record(
+            self.identity,
+            namespace=NAMESPACE,
+            peer_id=peer_id,
+            addresses=[private_address],
+            revision=0,
+        )
+        self.assertEqual(
+            verify_record(
+                record,
+                namespace=NAMESPACE,
+                fingerprint=self.identity.node_id,
+                address_policy="local",
+            )["binding"]["peer_id"],
+            peer_id,
+        )
+        with self.assertRaises(BindingError) as raised:
+            verify_record(
+                record,
+                namespace=NAMESPACE,
+                fingerprint=self.identity.node_id,
+                address_policy="public",
+            )
+        self.assertEqual(raised.exception.code, "ADDRESS_POLICY")
+
+        with self.assertRaises(BindingError) as raised:
+            create_signed_record(
+                self.identity,
+                namespace=NAMESPACE,
+                peer_id=peer_id,
+                addresses=[f"/ip4/8.8.8.8/tcp/41000/p2p/{peer_id}"],
+                revision=0,
+            )
+        self.assertEqual(raised.exception.code, "INVALID_ADDRESS")
+
+    async def test_signed_binding_keeps_expiry_revocation_and_identity_checks(self):
+        peer_id = "peerDeviceA"
+        record = signed_record(self.identity, peer_id)
+        with self.assertRaises(BindingError) as raised:
+            verify_record(
+                record,
+                namespace=NAMESPACE,
+                fingerprint=self.identity.node_id,
+                now=datetime.strptime(record["binding"]["issued_at"], "%Y-%m-%dT%H:%M:%SZ").replace(
+                    tzinfo=timezone.utc
+                )
+                + timedelta(hours=25),
+            )
+        self.assertEqual(raised.exception.code, "EXPIRED_OR_INVALID_LIFETIME")
+
+        expired_lease = copy.deepcopy(record)
+        expired_lease["binding"]["address_leases"][0]["expires_at"] = record["binding"]["issued_at"]
+        with self.assertRaises(BindingError) as raised:
+            verify_record(expired_lease, namespace=NAMESPACE, fingerprint=self.identity.node_id)
+        self.assertEqual(raised.exception.code, "EXPIRED_ADDRESS_LEASE")
+
+        with self.assertRaises(BindingError) as raised:
+            verify_record(record, namespace=NAMESPACE, fingerprint="00:00:00:00:00:00:00:00")
+        self.assertEqual(raised.exception.code, "FINGERPRINT_MISMATCH")
+
+        revoked = signed_record(self.identity, peer_id, revision=1, revoked=True)
+        verified_revocation = verify_record(
+            revoked,
+            namespace=NAMESPACE,
+            fingerprint=self.identity.node_id,
+        )
+        self.assertTrue(verified_revocation["revoked"])
+        cache = BindingCache(NAMESPACE, self.identity.node_id)
+        cache.apply([record])
+        cache.apply([revoked])
+        self.assertEqual(cache.records, [])
+
+    async def test_private_remote_webrtc_direct_address_is_not_selected_for_outbound_dial(
+        self,
+    ):
         remote_identity = Identity.create()
         transport_peer_id = "12D3KooWTestTransportPeer"
         record = create_signed_record(
-            remote_identity, namespace="mycelium:mainnet", peer_id=transport_peer_id,
+            remote_identity,
+            namespace="mycelium:mainnet",
+            peer_id=transport_peer_id,
             addresses=[
-                f"/ip4/192.168.1.20/udp/41000/webrtc-direct/certhash/uEiTest/p2p/{transport_peer_id}"
-            ], revision=0,
+                f"/ip4/192.168.1.20/udp/41000/webrtc-direct/certhash/"
+                f"uEiDGrRzwKcqCCi3SWug0XrsOlguVRtt73feASunzPuTR5A/p2p/{transport_peer_id}",
+                f"/ip4/192.0.2.1/udp/41000/webrtc-direct/certhash/"
+                f"uEiDGrRzwKcqCCi3SWug0XrsOlguVRtt73feASunzPuTR5A/p2p/{transport_peer_id}",
+            ],
+            revision=0,
         )
         cache = BindingCache("mycelium:mainnet", remote_identity.node_id, self.store)
         cache.apply([record])
-        self.node.transport_binding_caches[("mycelium:mainnet", remote_identity.node_id)] = cache
+        self.node.transport_binding_caches[
+            ("mycelium:mainnet", remote_identity.node_id)
+        ] = cache
         self.node.libp2p_binding_lookup_at[remote_identity.node_id] = time.monotonic()
         self.node.libp2p_transport = FakeLibp2pTransport()
         self.node.signalling = FakeSignalling()
@@ -108,7 +221,226 @@ class TransportBindingPeerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(addresses, [])
         self.assertEqual(self.node._resolve_libp2p_peer(transport_peer_id), remote_identity.node_id)
 
-    async def test_failed_libp2p_dial_falls_back_to_aiortc_offer_when_local_mycelium_peer_is_elected(self):
+    async def test_public_ipv6_remote_webrtc_direct_address_is_selected_for_outbound_dial(
+        self,
+    ):
+        remote_identity = Identity.create()
+        transport_peer_id = "12D3KooWTestTransportPeer"
+        address = (
+            f"/ip6/2606:4700:4700::1111/udp/41000/webrtc-direct/certhash/"
+            f"uEiDGrRzwKcqCCi3SWug0XrsOlguVRtt73feASunzPuTR5A/p2p/{transport_peer_id}"
+        )
+        record = create_signed_record(
+            remote_identity,
+            namespace="mycelium:mainnet",
+            peer_id=transport_peer_id,
+            addresses=[address],
+            revision=0,
+        )
+        cache = BindingCache("mycelium:mainnet", remote_identity.node_id, self.store)
+        cache.apply([record])
+        self.node.transport_binding_caches[
+            ("mycelium:mainnet", remote_identity.node_id)
+        ] = cache
+        self.node.libp2p_binding_lookup_at[remote_identity.node_id] = time.monotonic()
+        self.node.libp2p_transport = FakeLibp2pTransport()
+        self.node.signalling = FakeSignalling()
+
+        addresses = await self.node._load_libp2p_addresses(remote_identity.node_id)
+
+        self.assertEqual(addresses, [(transport_peer_id, address)])
+
+    async def test_only_the_configured_relay_is_selected_and_direct_addresses_come_first(
+        self,
+    ):
+        remote_identity = Identity.create()
+        transport_peer_id = "12D3KooWTestTransportPeer"
+        relay_peer_id = "12D3KooWRelayPeer"
+        configured_relay = f"/dns4/relay.example.test/tcp/443/tls/ws/p2p/{relay_peer_id}"
+        allowed_relay_address = configured_relay + f"/p2p-circuit/webrtc/p2p/{transport_peer_id}"
+        untrusted_relay_address = (
+            f"/dns4/attacker.example.test/tcp/443/tls/ws/p2p/{relay_peer_id}"
+            f"/p2p-circuit/webrtc/p2p/{transport_peer_id}"
+        )
+        direct_address = (
+            f"/ip4/8.8.8.8/udp/41000/webrtc-direct/certhash/"
+            f"uEiDGrRzwKcqCCi3SWug0XrsOlguVRtt73feASunzPuTR5A/p2p/{transport_peer_id}"
+        )
+        record = create_signed_record(
+            remote_identity,
+            namespace="mycelium:mainnet",
+            peer_id=transport_peer_id,
+            addresses=[untrusted_relay_address, allowed_relay_address, direct_address],
+            revision=0,
+        )
+        cache = BindingCache("mycelium:mainnet", remote_identity.node_id, self.store)
+        cache.apply([record])
+        self.node.transport_binding_caches[
+            ("mycelium:mainnet", remote_identity.node_id)
+        ] = cache
+        self.node.libp2p_binding_lookup_at[remote_identity.node_id] = time.monotonic()
+        self.node.libp2p_transport = FakeLibp2pTransport()
+        self.node.libp2p_relay_multiaddr = configured_relay
+        self.node.signalling = FakeSignalling()
+
+        addresses = await self.node._load_libp2p_addresses(remote_identity.node_id)
+
+        self.assertEqual(
+            addresses,
+            [
+                (transport_peer_id, direct_address),
+                (transport_peer_id, allowed_relay_address),
+            ],
+        )
+
+    async def test_failed_direct_dial_uses_allowlisted_relay_as_fallback(self):
+        remote_identity = Identity.create()
+        transport_peer_id = "12D3KooWRemoteTransportPeer"
+        relay_peer_id = "12D3KooWRelayPeer"
+        configured_relay = (
+            f"/dns4/relay.example.test/tcp/443/tls/ws/p2p/{relay_peer_id}"
+        )
+        relay_address = (
+            configured_relay + f"/p2p-circuit/webrtc/p2p/{transport_peer_id}"
+        )
+        direct_address = (
+            f"/ip4/8.8.8.8/udp/41000/webrtc-direct/certhash/"
+            f"uEiDGrRzwKcqCCi3SWug0XrsOlguVRtt73feASunzPuTR5A/p2p/{transport_peer_id}"
+        )
+        record = create_signed_record(
+            remote_identity,
+            namespace="mycelium:mainnet",
+            peer_id=transport_peer_id,
+            addresses=[relay_address, direct_address],
+            revision=0,
+        )
+        cache = BindingCache("mycelium:mainnet", remote_identity.node_id, self.store)
+        cache.apply([record])
+        self.node.transport_binding_caches[
+            ("mycelium:mainnet", remote_identity.node_id)
+        ] = cache
+        self.node.libp2p_binding_lookup_at[remote_identity.node_id] = time.monotonic()
+        self.node.libp2p_peer_id = "12D3KooALocalTransportPeer"
+        self.node.libp2p_relay_multiaddr = configured_relay
+        self.node.signalling = FakeSignalling()
+
+        class DirectThenRelayTransport(FakeLibp2pTransport):
+            def __init__(self):
+                self.attempts = []
+
+            async def dial(self, transport_peer_id, address, mycelium_peer_id):
+                self.attempts.append(address)
+                if address == direct_address:
+                    raise ConnectionError("simulated direct WebRTC failure")
+
+        transport = DirectThenRelayTransport()
+        self.node.libp2p_transport = transport
+
+        self.assertIs(await self.node._try_libp2p_connection(remote_identity.node_id), True)
+        self.assertEqual(transport.attempts, [direct_address, relay_address])
+
+    async def test_relay_outage_uses_exponential_retry_backoff(self):
+        remote_identity = Identity.create()
+        transport_peer_id = "12D3KooWRemoteTransportPeer"
+        relay_peer_id = "12D3KooWRelayPeer"
+        configured_relay = (
+            f"/dns4/relay.example.test/tcp/443/tls/ws/p2p/{relay_peer_id}"
+        )
+        relay_address = (
+            configured_relay + f"/p2p-circuit/webrtc/p2p/{transport_peer_id}"
+        )
+        direct_address = (
+            f"/ip4/8.8.8.8/udp/41000/webrtc-direct/certhash/"
+            f"uEiDGrRzwKcqCCi3SWug0XrsOlguVRtt73feASunzPuTR5A/p2p/{transport_peer_id}"
+        )
+        record = create_signed_record(
+            remote_identity,
+            namespace="mycelium:mainnet",
+            peer_id=transport_peer_id,
+            addresses=[relay_address, direct_address],
+            revision=0,
+        )
+        cache = BindingCache("mycelium:mainnet", remote_identity.node_id, self.store)
+        cache.apply([record])
+        self.node.transport_binding_caches[
+            ("mycelium:mainnet", remote_identity.node_id)
+        ] = cache
+        self.node.libp2p_binding_lookup_at[remote_identity.node_id] = time.monotonic()
+        self.node.libp2p_peer_id = "12D3KooALocalTransportPeer"
+        self.node.libp2p_relay_multiaddr = configured_relay
+        self.node.signalling = FakeSignalling()
+
+        class OutageThenRecoveryTransport(FakeLibp2pTransport):
+            def __init__(self):
+                self.attempts = []
+                self.relay_available = False
+
+            async def dial(self, peer, address, fingerprint):
+                self.attempts.append(address)
+                if address == direct_address:
+                    raise ConnectionError("direct route unavailable")
+                if not self.relay_available:
+                    raise ConnectionError("relay temporarily unavailable")
+
+        transport = OutageThenRecoveryTransport()
+        self.node.libp2p_transport = transport
+
+        self.assertIs(
+            await self.node._try_libp2p_connection(remote_identity.node_id), False
+        )
+        failures, retry_at = self.node.libp2p_relay_retry[remote_identity.node_id]
+        self.assertEqual(failures, 1)
+        self.assertGreater(retry_at, time.monotonic())
+        self.assertEqual(transport.attempts, [direct_address, relay_address])
+
+        # After the first retry interval expires, another failure doubles
+        # the delay to four seconds.
+        self.node.libp2p_relay_retry[remote_identity.node_id] = (failures, 0.0)
+        self.assertIs(
+            await self.node._try_libp2p_connection(remote_identity.node_id), False
+        )
+        failures, retry_at = self.node.libp2p_relay_retry[remote_identity.node_id]
+        self.assertEqual(failures, 2)
+        self.assertGreaterEqual(retry_at - time.monotonic(), 3.9)
+
+        # Direct dialing remains available, but the failed relay is skipped
+        # during its next retry window.
+        self.assertIs(
+            await self.node._try_libp2p_connection(remote_identity.node_id), False
+        )
+        self.assertEqual(
+            transport.attempts,
+            [
+                direct_address,
+                relay_address,
+                direct_address,
+                relay_address,
+                direct_address,
+            ],
+        )
+
+        transport.relay_available = True
+        self.node.libp2p_relay_retry[remote_identity.node_id] = (2, 0.0)
+        self.assertIs(
+            await self.node._try_libp2p_connection(remote_identity.node_id), True
+        )
+        self.assertEqual(
+            transport.attempts,
+            [
+                direct_address,
+                relay_address,
+                direct_address,
+                relay_address,
+                direct_address,
+                direct_address,
+                relay_address,
+            ],
+        )
+        self.assertNotIn(remote_identity.node_id, self.node.libp2p_relay_retry)
+
+    async def test_failed_libp2p_dial_falls_back_to_aiortc_offer_when_local_mycelium_peer_is_elected(
+        self,
+    ):
         remote_identity = Identity.create()
         while self.identity.node_id >= remote_identity.node_id:
             remote_identity = Identity.create()
@@ -118,13 +450,16 @@ class TransportBindingPeerTests(unittest.IsolatedAsyncioTestCase):
             namespace="mycelium:mainnet",
             peer_id=remote_transport_peer_id,
             addresses=[
-                f"/ip4/8.8.8.8/udp/41000/webrtc-direct/certhash/uEiTest/p2p/{remote_transport_peer_id}"
+                f"/ip4/8.8.8.8/udp/41000/webrtc-direct/certhash/"
+                f"uEiDGrRzwKcqCCi3SWug0XrsOlguVRtt73feASunzPuTR5A/p2p/{remote_transport_peer_id}"
             ],
             revision=0,
         )
         cache = BindingCache("mycelium:mainnet", remote_identity.node_id, self.store)
         cache.apply([record])
-        self.node.transport_binding_caches[("mycelium:mainnet", remote_identity.node_id)] = cache
+        self.node.transport_binding_caches[
+            ("mycelium:mainnet", remote_identity.node_id)
+        ] = cache
         self.node.libp2p_binding_lookup_at[remote_identity.node_id] = time.monotonic()
         self.node.libp2p_peer_id = "12D3KooALocalTransportPeer"
         self.node.signalling = FakeSignalling()
@@ -147,22 +482,82 @@ class TransportBindingPeerTests(unittest.IsolatedAsyncioTestCase):
 
         self.node._create_offer.assert_awaited_once_with(remote_identity.node_id)
 
-    async def test_libp2p_binding_publication_uses_public_address_and_correlated_discovery_results(self):
+    async def test_failed_direct_and_relay_dials_fall_back_to_aiortc_offer(self):
+        remote_identity = Identity.create()
+        while self.identity.node_id >= remote_identity.node_id:
+            remote_identity = Identity.create()
+        transport_peer_id = "12D3KooWRemoteTransportPeer"
+        relay_peer_id = "12D3KooWRelayPeer"
+        configured_relay = (
+            f"/dns4/relay.example.test/tcp/443/tls/ws/p2p/{relay_peer_id}"
+        )
+        relay_address = (
+            configured_relay + f"/p2p-circuit/webrtc/p2p/{transport_peer_id}"
+        )
+        direct_address = (
+            f"/ip4/8.8.8.8/udp/41000/webrtc-direct/certhash/"
+            f"uEiDGrRzwKcqCCi3SWug0XrsOlguVRtt73feASunzPuTR5A/p2p/{transport_peer_id}"
+        )
+        record = create_signed_record(
+            remote_identity,
+            namespace="mycelium:mainnet",
+            peer_id=transport_peer_id,
+            addresses=[relay_address, direct_address],
+            revision=0,
+        )
+        cache = BindingCache("mycelium:mainnet", remote_identity.node_id, self.store)
+        cache.apply([record])
+        self.node.transport_binding_caches[
+            ("mycelium:mainnet", remote_identity.node_id)
+        ] = cache
+        self.node.libp2p_binding_lookup_at[remote_identity.node_id] = time.monotonic()
+        self.node.libp2p_peer_id = "12D3KooALocalTransportPeer"
+        self.node.libp2p_relay_multiaddr = configured_relay
+        self.node.signalling = FakeSignalling()
+        self.node.online_peers = {remote_identity.node_id}
+
+        class FailingDirectAndRelayTransport(FakeLibp2pTransport):
+            def __init__(self):
+                self.attempts = []
+
+            async def dial(self, transport_peer_id, address, mycelium_peer_id):
+                self.attempts.append(address)
+                raise ConnectionError("simulated transport outage")
+
+        transport = FailingDirectAndRelayTransport()
+        self.node.libp2p_transport = transport
+        self.node._create_offer = AsyncMock()
+
+        await self.node.maintain_connections()
+
+        self.assertEqual(transport.attempts, [direct_address, relay_address])
+        self.node._create_offer.assert_awaited_once_with(remote_identity.node_id)
+
+    async def test_libp2p_binding_publication_uses_public_address_and_correlated_discovery_results(
+        self,
+    ):
         signalling = FakeSignalling()
         self.node.signalling = signalling
         self.node.libp2p_transport = FakeLibp2pTransport()
         self.node.libp2p_peer_id = "12D3KooWEeCc1VjvjYaXAn68RJmSgGccyhqG5bNsRYSVq5o9pxAu"
         self.node.libp2p_addresses = [
-            "/ip4/8.8.8.8/udp/41000/webrtc-direct/certhash/uEiDGrRzwKcqCCi3SWug0XrsOlguVRtt73feASunzPuTR5A/p2p/12D3KooWEeCc1VjvjYaXAn68RJmSgGccyhqG5bNsRYSVq5o9pxAu"
+            "/ip4/8.8.8.8/udp/41000/webrtc-direct/certhash/uEiDGrRzwKcqCCi3SWug0XrsOlguVRtt73feASunzPuTR5A/p2p/12D3KooWEeCc1VjvjYaXAn68RJmSgGccyhqG5bNsRYSVq5o9pxAu",
+            "/ip6/2606:4700:4700::1111/udp/41000/webrtc-direct/certhash/uEiDGrRzwKcqCCi3SWug0XrsOlguVRtt73feASunzPuTR5A/p2p/12D3KooWEeCc1VjvjYaXAn68RJmSgGccyhqG5bNsRYSVq5o9pxAu",
+            "/ip4/192.168.1.20/udp/41000/webrtc-direct/certhash/uEiDGrRzwKcqCCi3SWug0XrsOlguVRtt73feASunzPuTR5A/p2p/12D3KooWEeCc1VjvjYaXAn68RJmSgGccyhqG5bNsRYSVq5o9pxAu",
+            "/ip4/192.0.2.1/udp/41000/webrtc-direct/certhash/uEiDGrRzwKcqCCi3SWug0XrsOlguVRtt73feASunzPuTR5A/p2p/12D3KooWEeCc1VjvjYaXAn68RJmSgGccyhqG5bNsRYSVq5o9pxAu",
         ]
         pending = asyncio.create_task(self.node._publish_libp2p_binding())
         await asyncio.sleep(0)
         get_request = signalling.messages[0]
         self.assertEqual(get_request["type"], "TRANSPORT_BINDING_GET")
-        await self.node._handle_discovery_packet({
-            "type": "TRANSPORT_BINDING_RESULT", "request_id": get_request["request_id"],
-            "ok": True, "records": [],
-        })
+        await self.node._handle_discovery_packet(
+            {
+                "type": "TRANSPORT_BINDING_RESULT",
+                "request_id": get_request["request_id"],
+                "ok": True,
+                "records": [],
+            }
+        )
         for _ in range(10):
             if len(signalling.messages) > 1:
                 break
@@ -171,18 +566,30 @@ class TransportBindingPeerTests(unittest.IsolatedAsyncioTestCase):
         publish_request = signalling.messages[1]
         self.assertEqual(publish_request["type"], "TRANSPORT_BINDING_PUBLISH")
         verified = verify_record(
-            publish_request["record"], namespace="mycelium:mainnet",
-            fingerprint=self.identity.node_id, highest_revision=-1,
+            publish_request["record"],
+            namespace="mycelium:mainnet",
+            fingerprint=self.identity.node_id,
+            highest_revision=-1,
         )
         self.assertEqual(verified["binding"]["peer_id"], self.node.libp2p_peer_id)
-        await self.node._handle_discovery_packet({
-            "type": "TRANSPORT_BINDING_RESULT",
-            "request_id": publish_request["request_id"], "ok": True, "revision": 0,
-        })
+        self.assertEqual(
+            [lease["address"] for lease in verified["binding"]["address_leases"]],
+            self.node.libp2p_addresses[:2],
+        )
+        await self.node._handle_discovery_packet(
+            {
+                "type": "TRANSPORT_BINDING_RESULT",
+                "request_id": publish_request["request_id"],
+                "ok": True,
+                "revision": 1,
+            }
+        )
         await pending
-        self.assertEqual(self.store.get_setting("libp2p_binding_revision"), "0")
+        self.assertEqual(self.store.get_setting("libp2p_binding_revision"), "1")
 
-    async def test_get_is_explicit_verifies_and_caches_without_dialing_or_publishing(self):
+    async def test_get_is_explicit_verifies_and_caches_without_dialing_or_publishing(
+        self,
+    ):
         signalling = FakeSignalling()
         self.node.signalling = signalling
         pending = asyncio.create_task(self.node.get_transport_bindings(NAMESPACE))
@@ -194,12 +601,14 @@ class TransportBindingPeerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(signalling.messages), 1)
 
         record = signed_record(self.identity, "peerDeviceA")
-        await self.node._handle_discovery_packet({
-            "type": "TRANSPORT_BINDING_RESULT",
-            "request_id": request["request_id"],
-            "ok": True,
-            "records": [record],
-        })
+        await self.node._handle_discovery_packet(
+            {
+                "type": "TRANSPORT_BINDING_RESULT",
+                "request_id": request["request_id"],
+                "ok": True,
+                "records": [record],
+            }
+        )
         self.assertEqual(await pending, [record])
 
         self.store.close()
@@ -221,12 +630,14 @@ class TransportBindingPeerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(request["fingerprint"], second_identity.node_id)
 
         record = signed_record(second_identity, "peerDeviceB")
-        await self.node._handle_discovery_packet({
-            "type": "TRANSPORT_BINDING_RESULT",
-            "request_id": request["request_id"],
-            "ok": True,
-            "records": [record],
-        })
+        await self.node._handle_discovery_packet(
+            {
+                "type": "TRANSPORT_BINDING_RESULT",
+                "request_id": request["request_id"],
+                "ok": True,
+                "records": [record],
+            }
+        )
 
         self.assertEqual(await pending, [record])
         self.assertEqual(
@@ -245,7 +656,9 @@ class TransportBindingPeerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(raised.exception.code, "INVALID_FINGERPRINT")
         self.assertEqual(signalling.messages, [])
 
-    async def test_revisions_and_revocation_are_per_peer_id_and_persisted_atomically(self):
+    async def test_revisions_and_revocation_are_per_peer_id_and_persisted_atomically(
+        self,
+    ):
         peer_a = "peerDeviceA"
         peer_b = "peerDeviceB"
         cache = BindingCache(NAMESPACE, self.identity.node_id, self.store)

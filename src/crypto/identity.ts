@@ -91,6 +91,20 @@ export async function verifySignedString(publicKeyBase64: string, data: string, 
   );
 }
 
+export function publicKeysMatchByteForByte(left: string, right: string): boolean {
+  try {
+    const leftBytes = atob(left.replace(/\s/g, ''));
+    const rightBytes = atob(right.replace(/\s/g, ''));
+    if (leftBytes.length !== rightBytes.length) return false;
+    for (let index = 0; index < leftBytes.length; index += 1) {
+      if (leftBytes.charCodeAt(index) !== rightBytes.charCodeAt(index)) return false;
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export function deriveFingerprint(publicKeyBase64: string) {
   const stripped = publicKeyBase64.replace(/\s+/g, '');
   const hash = crypto.subtle.digest('SHA-256', new TextEncoder().encode(stripped));

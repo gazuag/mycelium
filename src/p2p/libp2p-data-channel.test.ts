@@ -62,6 +62,31 @@ describe('Libp2pDataChannelAdapter', () => {
     expect(stream.maxWriteBufferLength).toBe(MAX_LIBP2P_PEER_MESSAGE_BYTES * 4);
   });
 
+  it('buffers early packets until the application handler is attached', () => {
+    const stream = new FakeStream();
+    const channel = new Libp2pDataChannelAdapter(stream as unknown as Stream);
+    channel.activate();
+
+    stream.emitMessage(encodeLibp2pFrame(new TextEncoder().encode('early HELLO')));
+    stream.emitMessage(encodeLibp2pFrame(new TextEncoder().encode('early PROFILE_UPDATE')));
+    const received: string[] = [];
+    expect(received).toEqual([]);
+
+    channel.onmessage = ((event: MessageEvent) => received.push(event.data)) as RTCDataChannel['onmessage'];
+    expect(received).toEqual(['early HELLO', 'early PROFILE_UPDATE']);
+    channel.close();
+  });
+
+  it('rejects a pre-attachment message queue that exceeds its bounded capacity', () => {
+    const stream = new FakeStream();
+    const channel = new Libp2pDataChannelAdapter(stream as unknown as Stream);
+    channel.activate();
+    const frame = encodeLibp2pFrame(new TextEncoder().encode('queued'));
+    for (let index = 0; index < 33; index += 1) stream.emitMessage(frame);
+    expect(stream.abort).toHaveBeenCalledOnce();
+    expect(channel.readyState).toBe('closed');
+  });
+
   it('decodes fragmented headers and bodies', () => {
     const decoder = new Libp2pFrameDecoder();
     const frame = encodeLibp2pFrame(new TextEncoder().encode('fragmented'));

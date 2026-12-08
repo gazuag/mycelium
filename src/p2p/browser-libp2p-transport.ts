@@ -10,7 +10,7 @@ import {
   type SignedTransportBinding
 } from '../crypto/transport-binding';
 import { getTransportBindings, publishTransportBinding } from '../services/transport-binding-discovery';
-import { loadTransportBindingHighestRevision } from '../storage/transport-binding-revisions';
+import { addTransportBindingSourceObservation, advanceTransportBindingRevisions, loadTransportBindingHighestRevision } from '../storage/transport-binding-revisions';
 import { parseSecureRelayAddress } from './libp2p-relay-address';
 
 export const MYCELIUM_MAINNET_NAMESPACE = 'mycelium:mainnet';
@@ -201,7 +201,10 @@ function timestamp(secondsFromNow: number): string {
 
 export class BrowserLibp2pTransport {
   private node: BrowserLibp2pNode | null = null;
+  private nodeActive = false;
   private peerId: string | null = null;
+  private publishedBinding: SignedTransportBinding | null = null;
+  private localBinding: SignedTransportBinding | null = null;
   private stopped = false;
   private nodeStopPromise: Promise<void> | null = null;
   private readonly relayMultiaddr: string | undefined;
@@ -214,7 +217,7 @@ export class BrowserLibp2pTransport {
   private readonly bindingRetryIntervalMs: number;
   private readonly addressChangeDebounceMs: number;
   private bindingRefreshTimer: ReturnType<typeof setTimeout> | null = null;
-  private bindingRefreshContext: { socket: WebSocket; fingerprint: string; peerId: string } | null = null;
+  private bindingRefreshContext: { socket?: WebSocket; fingerprint: string; peerId: string } | null = null;
   private addressChangeListener: EventListener | null = null;
   private refreshInFlight = false;
   private lastPublishedAddress: string | null = null;
@@ -237,7 +240,7 @@ export class BrowserLibp2pTransport {
     this.addressChangeDebounceMs = options.addressChangeDebounceMs ?? 250;
   }
 
-  async start(socket: WebSocket): Promise<{ peerId: string; published: boolean }> {
+  async start(socket?: WebSocket): Promise<{ peerId: string; published: boolean }> {
     if (this.node || this.stopped) throw new Error('Browser libp2p transport cannot be started in its current state');
     const relay = this.relayMultiaddr ? parseSecureRelayAddress(this.relayMultiaddr) : undefined;
     const fingerprint = await transportBindingFingerprint(this.identity.publicKey);
@@ -250,6 +253,7 @@ export class BrowserLibp2pTransport {
     this.node = node;
     try {
       await node.start();
+      this.nodeActive = !this.stopped;
 
       const peerId = peerIdFromPrivateKey(privateKey).toString();
       this.peerId = peerId;
@@ -260,15 +264,20 @@ export class BrowserLibp2pTransport {
       if (this.stopped) return { peerId, published: false };
       const address = await waitForRoutableWebRtcAddress(node, peerId, this.addressWaitTimeoutMs);
       if (this.stopped) return { peerId, published: false };
-      await this.publishAddressBinding(socket, fingerprint, peerId, address);
-      if (this.stopped) return { peerId, published: true };
-      this.bindingRefreshContext = { socket, fingerprint, peerId };
+      this.bindingRefreshContext = { ...(socket?.readyState === 1 ? { socket } : {}), fingerprint, peerId };
       const relayPeerIdComponent = relay.address.getComponents().filter(({ name }) => name === 'p2p').pop();
       if (!relayPeerIdComponent?.value) throw new Error('Configured relay multiaddr has no Peer ID');
       this.relayPeerId = peerIdFromString(relayPeerIdComponent.value);
+      if (socket?.readyState === 1) {
+        await this.publishAddressBinding(socket, fingerprint, peerId, address);
+        if (this.stopped) return { peerId, published: true };
+        this.attachAddressChangeListeners(node);
+        this.scheduleBindingRefresh(this.addressCheckIntervalMs);
+        return { peerId, published: true };
+      }
+      await this.createOrRefreshLocalBinding(fingerprint, peerId, address);
       this.attachAddressChangeListeners(node);
-      this.scheduleBindingRefresh(this.addressCheckIntervalMs);
-      return { peerId, published: true };
+      return { peerId, published: false };
     } catch (error) {
       try {
         await this.stop();
@@ -282,22 +291,29 @@ export class BrowserLibp2pTransport {
     }
   }
 
-  private async publishAddressBinding(
-    socket: WebSocket,
+  private async createOrRefreshLocalBinding(
     fingerprint: string,
     peerId: string,
     address: string
-  ): Promise<void> {
-    const storedRevision = await loadTransportBindingHighestRevision(
-      this.namespace,
-      fingerprint,
-      peerId
+  ): Promise<SignedTransportBinding> {
+    const existing = this.localBinding;
+    const existingLease = existing?.binding.address_leases.find((lease) =>
+      lease.type === 'multiaddr' && lease.address === address
     );
+    const existingExpiry = existingLease ? Date.parse(existingLease.expires_at) : 0;
+    if (existing
+      && existing.binding.mycelium_fingerprint === fingerprint
+      && existing.binding.peer_id === peerId
+      && !existing.binding.revoked
+      && Date.parse(existing.binding.expires_at) > Date.now() + this.bindingRefreshBeforeExpiryMs
+      && existingExpiry > Date.now() + this.bindingRefreshBeforeExpiryMs) {
+      return structuredClone(existing);
+    }
+
+    const storedRevision = await loadTransportBindingHighestRevision(this.namespace, fingerprint, peerId);
     const revision = Math.max(storedRevision, this.lastPublishedRevision) + 1;
     const issuedAt = Date.now();
     const expiresAt = issuedAt + MAX_TRANSPORT_BINDING_LIFETIME_SECONDS * 1000;
-    const timestampNow = timestamp(issuedAt);
-    const timestampExpires = timestamp(expiresAt);
     const record = await signTransportBinding({
       domain: 'mycelium.transport-binding',
       schema_version: 1,
@@ -307,24 +323,53 @@ export class BrowserLibp2pTransport {
       peer_id: peerId,
       transport_key_type: 'libp2p-ed25519',
       revision,
-      issued_at: timestampNow,
-      expires_at: timestampExpires,
+      issued_at: timestamp(issuedAt),
+      expires_at: timestamp(expiresAt),
       revoked: false,
       address_leases: [{
         type: 'multiaddr',
         address,
-        expires_at: timestampExpires
+        expires_at: timestamp(expiresAt)
       }]
     }, this.identity.privateKey);
 
+    await advanceTransportBindingRevisions([{
+      namespace: this.namespace,
+      fingerprint,
+      peerId,
+      revision,
+      expectedRevision: storedRevision,
+      record
+    }]);
+    await addTransportBindingSourceObservation(
+      this.namespace,
+      fingerprint,
+      peerId,
+      { source: 'local-self', observedAt: new Date().toISOString() }
+    );
+    this.localBinding = structuredClone(record);
+    this.lastPublishedRevision = revision;
+    return structuredClone(record);
+  }
+
+  private async publishAddressBinding(
+    socket: WebSocket,
+    fingerprint: string,
+    peerId: string,
+    address: string
+  ): Promise<void> {
+    if (socket.readyState !== 1) throw new Error('Discovery WebSocket is not open; transport binding publication is deferred');
+    const record = await this.createOrRefreshLocalBinding(fingerprint, peerId, address);
     if (this.stopped) return;
     const publishedRevision = await this.publishBinding(socket, record);
-    if (publishedRevision !== revision) {
+    if (publishedRevision !== record.binding.revision) {
       throw new Error('Transport-binding publication returned an unexpected revision');
     }
+    if (this.stopped) return;
+    this.publishedBinding = structuredClone(record);
     this.lastPublishedAddress = address;
-    this.lastPublishedExpiresAt = expiresAt;
-    this.lastPublishedRevision = revision;
+    this.lastPublishedExpiresAt = Date.parse(record.binding.expires_at);
+    this.lastPublishedRevision = record.binding.revision;
   }
 
   private attachAddressChangeListeners(node: BrowserLibp2pNode) {
@@ -366,7 +411,7 @@ export class BrowserLibp2pTransport {
     let retry = false;
 
     try {
-      if (context.socket.readyState !== 1) {
+      if (!context.socket || context.socket.readyState !== 1) {
         throw new Error('Discovery WebSocket is not open; transport binding refresh is deferred');
       }
       if (!this.relayMultiaddr || !this.relayPeerId) {
@@ -388,7 +433,11 @@ export class BrowserLibp2pTransport {
       const addressChanged = address !== this.lastPublishedAddress;
       const leaseNeedsRefresh = Date.now() >= this.lastPublishedExpiresAt - this.bindingRefreshBeforeExpiryMs;
       if (addressChanged || leaseNeedsRefresh) {
-        await this.publishAddressBinding(context.socket, context.fingerprint, context.peerId, address);
+        if (context.socket?.readyState === 1) {
+          await this.publishAddressBinding(context.socket, context.fingerprint, context.peerId, address);
+        } else {
+          await this.createOrRefreshLocalBinding(context.fingerprint, context.peerId, address);
+        }
       }
     } catch (error) {
       retry = true;
@@ -435,6 +484,9 @@ export class BrowserLibp2pTransport {
 
   stop(): Promise<void> {
     this.stopped = true;
+    this.nodeActive = false;
+    this.publishedBinding = null;
+    this.localBinding = null;
     if (this.nodeStopPromise) return this.nodeStopPromise;
     const node = this.node;
     if (this.bindingRefreshTimer !== null) {
@@ -462,6 +514,38 @@ export class BrowserLibp2pTransport {
     return this.peerId;
   }
 
+  getPublishedBinding(): SignedTransportBinding | null {
+    const record = this.publishedBinding;
+    const now = Date.now();
+    const bindingExpiresAt = record ? Date.parse(record.binding.expires_at) : 0;
+    if (this.stopped || !this.nodeActive || !this.node || !record
+      || record.binding.revoked
+      || !Number.isFinite(bindingExpiresAt)
+      || bindingExpiresAt <= now
+      || !record.binding.address_leases.some((lease) => lease.type === 'multiaddr'
+        && Number.isFinite(Date.parse(lease.expires_at))
+        && Date.parse(lease.expires_at) > now)) {
+      return null;
+    }
+    return structuredClone(record);
+  }
+
+  getLocalBinding(): SignedTransportBinding | null {
+    const record = this.localBinding;
+    const now = Date.now();
+    const bindingExpiresAt = record ? Date.parse(record.binding.expires_at) : 0;
+    if (this.stopped || !this.nodeActive || !this.node || !record
+      || record.binding.revoked
+      || !Number.isFinite(bindingExpiresAt)
+      || bindingExpiresAt <= now
+      || !record.binding.address_leases.some((lease) => lease.type === 'multiaddr'
+        && Number.isFinite(Date.parse(lease.expires_at))
+        && Date.parse(lease.expires_at) > now)) {
+      return null;
+    }
+    return structuredClone(record);
+  }
+
   setSignallingSocket(socket: WebSocket): void {
     if (this.stopped || !this.relayMultiaddr) return;
     if (!this.bindingRefreshContext) {
@@ -472,7 +556,34 @@ export class BrowserLibp2pTransport {
       clearTimeout(this.bindingRefreshTimer);
       this.bindingRefreshTimer = null;
     }
-    this.scheduleBindingRefresh(0);
+  }
+
+  async publishCurrentBinding(socket: WebSocket): Promise<boolean> {
+    if (this.stopped || !this.relayMultiaddr || !this.relayPeerId || !this.node) return false;
+    if (socket.readyState !== 1) throw new Error('Discovery WebSocket is not open; transport binding publication is deferred');
+    const context = this.bindingRefreshContext;
+    if (!context) throw new Error('Browser libp2p transport has no active binding publication context');
+    this.bindingRefreshContext = { ...context, socket };
+    if (this.bindingRefreshTimer !== null) {
+      clearTimeout(this.bindingRefreshTimer);
+      this.bindingRefreshTimer = null;
+    }
+    if (this.refreshInFlight) throw new Error('Transport-binding refresh is already in progress');
+    this.refreshInFlight = true;
+    try {
+      const relay = parseSecureRelayAddress(this.relayMultiaddr);
+      const relayConnections = this.node.getConnections(this.relayPeerId);
+      if (!relayConnections.some((connection) => connection.status === 'open')) {
+        await this.node.dial(relay.address, { signal: AbortSignal.timeout(RELAY_DIAL_TIMEOUT_MS) });
+      }
+      const address = await waitForRoutableWebRtcAddress(this.node, context.peerId, this.addressWaitTimeoutMs);
+      if (this.stopped) return false;
+      await this.publishAddressBinding(socket, context.fingerprint, context.peerId, address);
+      return this.getPublishedBinding() !== null;
+    } finally {
+      this.refreshInFlight = false;
+      if (!this.stopped) this.scheduleBindingRefresh(this.addressCheckIntervalMs);
+    }
   }
 
   getNode(): BrowserLibp2pNode | null {

@@ -127,6 +127,9 @@ function createHarness(options: {
   events?: DmEvents;
 } = {}) {
   let counterparty: string | null = options.counterparty ?? 'peer-key';
+  let encryptionPublicKey = options.trustedKey === undefined
+    ? 'trusted-key'
+    : options.trustedKey ?? undefined;
   let currentIdentity: DmObjectIdentity | null = identity;
   const events = options.events ?? createDmEvents();
   const getIdentity = () => currentIdentity;
@@ -145,9 +148,7 @@ function createHarness(options: {
     query: async () => []
   };
   const outbox = { get: async () => null };
-  const resolveSenderEncryptionKey = vi.fn((_: string): string | null => (
-    options.trustedKey === undefined ? 'trusted-key' : options.trustedKey
-  ));
+  const resolveSenderEncryptionKey = vi.fn((_: string): string | null => encryptionPublicKey ?? null);
   const dmService = { sendMessage };
   const runner = createRunner(() => useDmConversation({
     counterparty,
@@ -157,6 +158,7 @@ function createHarness(options: {
     resolveSenderEncryptionKey,
     dmService,
     events,
+    encryptionPublicKey,
     refreshIntervalMs: options.refreshIntervalMs ?? 100
   }));
   const mount = () => {
@@ -174,6 +176,7 @@ function createHarness(options: {
     outbox,
     get counterparty() { return counterparty; },
     set counterparty(value: string | null) { counterparty = value; },
+    set encryptionPublicKey(value: string | undefined) { encryptionPublicKey = value; },
     set identity(value: DmObjectIdentity | null) { currentIdentity = value; }
   };
 }
@@ -198,6 +201,23 @@ describe('useDmConversation', () => {
     harness.runner.render();
 
     expect(harness.runner.current.messages.map((item) => item.objectId)).toEqual(['old', 'new']);
+  });
+
+  it('reloads immediately when the contact encryption key arrives', async () => {
+    const harness = createHarness({ trustedKey: null });
+    harness.mount();
+    await settle();
+    harness.runner.render();
+    expect(harness.runner.current.noKey).toBe(true);
+
+    harness.encryptionPublicKey = 'trusted-key';
+    harness.runner.render();
+    harness.runner.commit();
+    await settle();
+    harness.runner.render();
+
+    expect(harness.runner.current.noKey).toBe(false);
+    expect(harness.loader).toHaveBeenCalledTimes(2);
   });
 
   it('reloads on a dm-arrived event and coalesces an event burst', async () => {

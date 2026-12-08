@@ -78,7 +78,23 @@ class PeerStore:
                 record_json TEXT NOT NULL,
                 PRIMARY KEY (namespace, fingerprint, peer_id)
             );
+            CREATE TABLE IF NOT EXISTS transport_binding_revision_heads (
+                namespace TEXT NOT NULL,
+                fingerprint TEXT NOT NULL,
+                peer_id TEXT NOT NULL,
+                revision INTEGER NOT NULL,
+                PRIMARY KEY (namespace, fingerprint, peer_id)
+            );
         """)
+        # Migrate existing cache rows into durable high-water marks before any
+        # cache pruning can occur. Revision heads survive payload expiry/pruning.
+        self.db.execute(
+            """INSERT OR IGNORE INTO transport_binding_revision_heads
+               (namespace, fingerprint, peer_id, revision)
+               SELECT namespace, fingerprint, peer_id, revision
+               FROM transport_binding_cache"""
+        )
+        self.db.commit()
         columns = {
             row["name"] for row in self.db.execute("PRAGMA table_info(objects)")
         }
@@ -345,12 +361,51 @@ class PeerStore:
         ).fetchall()
         return [(row["peer_id"], row["revision"], row["record_json"]) for row in rows]
 
+    def get_transport_binding_revision_heads(
+        self, namespace: str, fingerprint: str
+    ) -> list[tuple[str, int]]:
+        rows = self.db.execute(
+            """SELECT peer_id, revision FROM transport_binding_revision_heads
+               WHERE namespace = ? AND fingerprint = ? ORDER BY peer_id""",
+            (namespace, fingerprint),
+        ).fetchall()
+        return [(row["peer_id"], row["revision"]) for row in rows]
+
+    def get_transport_binding_fingerprints_for_peer(
+        self, namespace: str, peer_id: str
+    ) -> list[str]:
+        rows = self.db.execute(
+            """SELECT DISTINCT fingerprint FROM transport_binding_revision_heads
+               WHERE namespace = ? AND peer_id = ? ORDER BY fingerprint""",
+            (namespace, peer_id),
+        ).fetchall()
+        return [row["fingerprint"] for row in rows]
+
+    def get_transport_binding_records_for_namespace(
+        self, namespace: str, limit: int = 512
+    ) -> list[tuple[str, str, int, str]]:
+        """Enumerate a deterministic, bounded set of cached bindings for bootstrap."""
+        if type(limit) is not int or not 1 <= limit <= 512:
+            raise ValueError("namespace binding enumeration limit must be between 1 and 512")
+        rows = self.db.execute(
+            """SELECT fingerprint, peer_id, revision, record_json
+               FROM transport_binding_cache
+               WHERE namespace = ?
+               ORDER BY fingerprint, peer_id
+               LIMIT ?""",
+            (namespace, limit),
+        ).fetchall()
+        return [
+            (row["fingerprint"], row["peer_id"], row["revision"], row["record_json"])
+            for row in rows
+        ]
+
     def advance_transport_binding_revisions(self, updates: list[dict[str, Any]]) -> None:
         self.db.execute("BEGIN IMMEDIATE")
         try:
             for update in updates:
                 row = self.db.execute(
-                    """SELECT revision FROM transport_binding_cache
+                    """SELECT revision FROM transport_binding_revision_heads
                        WHERE namespace = ? AND fingerprint = ? AND peer_id = ?""",
                     (update["namespace"], update["fingerprint"], update["peer_id"]),
                 ).fetchone()
@@ -358,6 +413,17 @@ class PeerStore:
                 if current != update["expected_revision"] or update["revision"] <= current:
                     raise ValueError("transport-binding revision changed or is not newer")
             for update in updates:
+                self.db.execute(
+                    """INSERT INTO transport_binding_revision_heads
+                       (namespace, fingerprint, peer_id, revision)
+                       VALUES (?, ?, ?, ?)
+                       ON CONFLICT(namespace, fingerprint, peer_id) DO UPDATE SET
+                           revision = excluded.revision""",
+                    (
+                        update["namespace"], update["fingerprint"],
+                        update["peer_id"], update["revision"],
+                    ),
+                )
                 self.db.execute(
                     """INSERT INTO transport_binding_cache
                        (namespace, fingerprint, peer_id, revision, record_json)
@@ -372,6 +438,20 @@ class PeerStore:
                         update["revision"],
                         json.dumps(update["record"], ensure_ascii=False, separators=(",", ":"), allow_nan=False),
                     ),
+                )
+            for namespace, fingerprint in {
+                (update["namespace"], update["fingerprint"]) for update in updates
+            }:
+                self.db.execute(
+                    """DELETE FROM transport_binding_cache
+                       WHERE namespace = ? AND fingerprint = ?
+                         AND peer_id NOT IN (
+                           SELECT peer_id FROM transport_binding_cache
+                           WHERE namespace = ? AND fingerprint = ?
+                           ORDER BY revision DESC, peer_id ASC
+                           LIMIT 128
+                         )""",
+                    (namespace, fingerprint, namespace, fingerprint),
                 )
             self.db.commit()
         except Exception:

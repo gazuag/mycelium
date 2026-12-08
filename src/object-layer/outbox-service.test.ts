@@ -65,6 +65,12 @@ function makeMemoryOutbox(): OutboxStore {
     async update(entry) {
       entries.set(entry.object_id, structuredClone(entry));
     },
+    async acknowledge(objectId, peerId, acknowledgedAt) {
+      const entry = entries.get(objectId);
+      if (!entry || entry.delivery_acknowledged_at) return false;
+      entries.set(objectId, { ...entry, delivered_direct: true, delivery_acknowledged_at: acknowledgedAt, delivered_by: peerId });
+      return true;
+    },
     async remove(objectId) {
       entries.delete(objectId);
     },

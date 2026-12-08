@@ -20,7 +20,8 @@ import {
 import {
   MAX_TRANSPORT_BINDING_LIFETIME_SECONDS,
   signTransportBinding,
-  transportBindingFingerprint
+  transportBindingFingerprint,
+  verifyTransportBinding
 } from '../../src/crypto/transport-binding';
 import { validateObject } from '../../src/object-layer/envelope';
 import { encodeLibp2pFrame, Libp2pFrameDecoder } from '../../src/p2p/libp2p-data-channel';
@@ -243,7 +244,9 @@ async function handleSession(stream: any, connection: any) {
   stream.maxWriteBufferLength = 4 * 1024 * 1024;
   const frameDecoder = new Libp2pFrameDecoder();
   let remoteFingerprint: string | null = null;
+  let expectedRemotePublicKey: string | null = null;
   let remoteProfile: { fingerprint: string; publicKey: string } | null = null;
+  let bindingHandshakeReceived = false;
   const pendingUnauthenticatedPackets: any[] = [];
   let profileSent = false;
   let closed = false;
@@ -286,7 +289,8 @@ async function handleSession(stream: any, connection: any) {
     }
     if (packet.type === 'PROFILE_UPDATE' || packet.type === 'PROFILE_RESPONSE') {
       const authenticated = await authenticateRemoteProfile(packet);
-      if (!authenticated || authenticated.fingerprint !== remoteFingerprint) {
+      if (!authenticated || authenticated.fingerprint !== remoteFingerprint
+        || (expectedRemotePublicKey !== null && authenticated.publicKey !== expectedRemotePublicKey)) {
         throw new Error('Remote Mycelium profile authentication failed');
       }
       remoteProfile = authenticated;
@@ -368,11 +372,36 @@ async function handleSession(stream: any, connection: any) {
     try {
       const data = event.data instanceof Uint8Array ? event.data : event.data.subarray();
       for (const frame of frameDecoder.push(data)) {
-        const packet = JSON.parse(decoder.decode(frame));
-        packetQueue = packetQueue.then(() => handlePacket(packet)).catch((error) => {
-          console.warn(`SESSION_PACKET_REJECTED peer=${remoteFingerprint ?? connection.remotePeer} error=${error.message}`);
-          stream.abort(error);
-        });
+        const message = JSON.parse(decoder.decode(frame));
+        if (!bindingHandshakeReceived) {
+          bindingHandshakeReceived = true;
+          packetQueue = packetQueue.then(async () => {
+            if (!message || typeof message !== 'object' || Array.isArray(message)
+              || Object.keys(message).sort().join(',') !== 'binding,type'
+              || message.type !== 'MYCELIUM_BINDING_HANDSHAKE') {
+              throw new Error('Stream did not begin with a signed Mycelium transport-binding handshake');
+            }
+            const remoteBinding = await verifyTransportBinding(message.binding, {
+              namespace: NAMESPACE,
+              highestSeenRevision: -1
+            });
+            if (remoteBinding.binding.peer_id !== connection.remotePeer.toString()) {
+              throw new Error('Remote transport binding does not match the authenticated libp2p Peer ID');
+            }
+            remoteFingerprint = remoteBinding.binding.mycelium_fingerprint;
+            expectedRemotePublicKey = remoteBinding.binding.mycelium_public_key;
+            frameSend(stream, { type: 'MYCELIUM_BINDING_HANDSHAKE', binding });
+            console.info(`PEER_BINDING_AUTHENTICATED fingerprint=${remoteFingerprint}`);
+          }).catch((error) => {
+            console.warn(`SESSION_HANDSHAKE_REJECTED peer=${connection.remotePeer} error=${error.message}`);
+            stream.abort(error);
+          });
+        } else {
+          packetQueue = packetQueue.then(() => handlePacket(message)).catch((error) => {
+            console.warn(`SESSION_PACKET_REJECTED peer=${remoteFingerprint ?? connection.remotePeer} error=${error.message}`);
+            stream.abort(error);
+          });
+        }
       }
     } catch (error) {
       stream.abort(error instanceof Error ? error : new Error(String(error)));

@@ -30,6 +30,8 @@ export interface OutboxEntry {
   readonly replicated_to?: string[];
   readonly direct_send_attempted?: boolean;
   readonly delivered_direct?: boolean;
+  readonly delivery_acknowledged_at?: string;
+  readonly delivered_by?: string;
   readonly attempts: number;
   readonly last_attempt_at: string | null;
 }
@@ -39,6 +41,7 @@ export interface OutboxStore {
   get(objectId: string): Promise<OutboxEntry | null>;
   listPending(limit: number): Promise<OutboxEntry[]>;
   update(entry: OutboxEntry): Promise<void>;
+  acknowledge(objectId: string, peerId: string, acknowledgedAt: string): Promise<boolean>;
   remove(objectId: string): Promise<void>;
   pruneExpired(now: Date): Promise<number>;
 }
@@ -446,6 +449,7 @@ export class IndexedDbOutboxStore implements OutboxStore {
     const database = await this.getDatabase();
     const entries = await runRequest<OutboxEntry[]>(database, 'readonly', (store) => store.getAll(), OUTBOX_STORE_NAME);
     return entries
+      .filter((entry) => !entry.delivery_acknowledged_at)
       .sort((left, right) => {
         const leftAttempt = left.last_attempt_at ? Date.parse(left.last_attempt_at) : Number.NEGATIVE_INFINITY;
         const rightAttempt = right.last_attempt_at ? Date.parse(right.last_attempt_at) : Number.NEGATIVE_INFINITY;
@@ -458,7 +462,55 @@ export class IndexedDbOutboxStore implements OutboxStore {
 
   async update(entry: OutboxEntry): Promise<void> {
     const database = await this.getDatabase();
-    await runTransaction(database, 'readwrite', (store) => store.put(entry), OUTBOX_STORE_NAME);
+    await new Promise<void>((resolve, reject) => {
+      const transaction = database.transaction(OUTBOX_STORE_NAME, 'readwrite');
+      const store = transaction.objectStore(OUTBOX_STORE_NAME);
+      const request = store.get(entry.object_id);
+      request.onsuccess = () => {
+        const existing = request.result as OutboxEntry | undefined;
+        // Delivery receipts are monotonic. A flush may be persisting a stale
+        // attempt snapshot while the recipient's acknowledgement arrives.
+        // Never let that later write erase an already-recorded receipt.
+        const deliveredDirect = existing?.delivered_direct ?? entry.delivered_direct;
+        const acknowledgedAt = existing?.delivery_acknowledged_at ?? entry.delivery_acknowledged_at;
+        const deliveredBy = existing?.delivered_by ?? entry.delivered_by;
+        store.put({
+          ...entry,
+          ...(deliveredDirect === undefined ? {} : { delivered_direct: deliveredDirect }),
+          ...(acknowledgedAt === undefined ? {} : { delivery_acknowledged_at: acknowledgedAt }),
+          ...(deliveredBy === undefined ? {} : { delivered_by: deliveredBy })
+        } satisfies OutboxEntry);
+      };
+      request.onerror = () => reject(request.error);
+      transaction.oncomplete = () => resolve();
+      transaction.onerror = () => reject(transaction.error);
+      transaction.onabort = () => reject(transaction.error ?? new Error('Outbox update transaction aborted'));
+    });
+  }
+
+  async acknowledge(objectId: string, peerId: string, acknowledgedAt: string): Promise<boolean> {
+    const database = await this.getDatabase();
+    return new Promise((resolve, reject) => {
+      const transaction = database.transaction(OUTBOX_STORE_NAME, 'readwrite');
+      const store = transaction.objectStore(OUTBOX_STORE_NAME);
+      let acknowledged = false;
+      const request = store.get(objectId);
+      request.onsuccess = () => {
+        const entry = request.result as OutboxEntry | undefined;
+        if (!entry || entry.delivery_acknowledged_at) return;
+        store.put({
+          ...entry,
+          delivered_direct: true,
+          delivery_acknowledged_at: acknowledgedAt,
+          delivered_by: peerId
+        } satisfies OutboxEntry);
+        acknowledged = true;
+      };
+      request.onerror = () => reject(request.error);
+      transaction.oncomplete = () => resolve(acknowledged);
+      transaction.onerror = () => reject(transaction.error);
+      transaction.onabort = () => reject(transaction.error ?? new Error('Outbox acknowledgement transaction aborted'));
+    });
   }
 
   async remove(objectId: string): Promise<void> {

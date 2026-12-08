@@ -91,6 +91,23 @@ export interface ObjectStorePacket {
   readonly signature: string;
 }
 
+export interface DmDeliveryAckPacket {
+  readonly protocol: 'mycelium';
+  readonly version: 1;
+  readonly id: string;
+  readonly type: 'DM_DELIVERY_ACK';
+  readonly timestamp: string;
+  readonly sender: string;
+  readonly recipient: string | null;
+  readonly payload: {
+    readonly object_id: string;
+    readonly dm_author: string;
+    readonly dm_recipient: string;
+    readonly dm_created_at: string;
+  };
+  readonly signature: string;
+}
+
 export interface ObjectBatchPacket {
   readonly protocol: 'mycelium';
   readonly version: 1;
@@ -175,12 +192,12 @@ export interface FindResponsePacket {
   readonly signature: string;
 }
 
-export type ObjectPacket = ObjectStorePacket | ObjectBatchPacket | FindPacket | FindResponsePacket;
+export type ObjectPacket = ObjectStorePacket | ObjectBatchPacket | DmDeliveryAckPacket | FindPacket | FindResponsePacket;
 
 export interface ObjectTransport {
   connectedPeers(): string[];
   send(peerId: string, packet: ObjectPacket): Promise<void>;
-  onPacket(handler: (peerId: string, packet: ObjectPacket) => void): () => void;
+  onPacket(handler: (peerId: string, packet: ObjectPacket, sourceManager?: object) => void): () => void;
 }
 
 export type ObjectContent = Omit<

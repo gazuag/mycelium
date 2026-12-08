@@ -12,6 +12,10 @@ import {
   verifyTransportBinding,
   type SignedTransportBinding
 } from '../crypto/transport-binding';
+import {
+  validateTransportAddress,
+  type TransportAddressPolicy
+} from '../crypto/transport-address-policy';
 
 export const MYCELIUM_PEER_SESSION_PROTOCOL = '/mycelium/peer-session/1.0.0';
 
@@ -23,12 +27,16 @@ export interface BrowserLibp2pPeerSessionAdapterOptions {
   protocol?: string;
   dialTimeoutMs?: number;
   maxSessions?: number;
+  getLocalBinding?: () => SignedTransportBinding | null;
+  onAuthenticatedBinding?: (record: SignedTransportBinding) => void | Promise<void>;
+  addressPolicy?: TransportAddressPolicy;
 }
 
 export type IncomingLibp2pPeerSessionHandler = (
   transportPeerId: string,
   channel: Libp2pDataChannelAdapter,
-  connection: Connection
+  connection: Connection,
+  remoteBinding: SignedTransportBinding
 ) => void | Promise<void>;
 
 function assertDirectWebRtcConnection(connection: Connection, expectedPeerId?: string): string {
@@ -50,28 +58,13 @@ function assertDirectWebRtcConnection(connection: Connection, expectedPeerId?: s
   return remotePeerId;
 }
 
-function isPublicWebRtcDirectAddress(value: string): boolean {
+function isDialableWebRtcDirectAddress(
+  value: string,
+  expectedPeerId: string,
+  addressPolicy: TransportAddressPolicy
+): boolean {
   try {
-    const components = multiaddr(value).getComponents();
-    const ip = components.find(({ name }) => name === 'ip4')?.value;
-    if (!ip) return false;
-    const octets = ip.split('.').map(Number);
-    if (octets.length !== 4 || octets.some((part) => !Number.isInteger(part) || part < 0 || part > 255)) {
-      return false;
-    }
-    const [a, b, c] = octets;
-    return !(
-      a === 0 || a === 10 || a === 127 || a >= 224
-      || (a === 100 && b >= 64 && b <= 127)
-      || (a === 169 && b === 254)
-      || (a === 172 && b >= 16 && b <= 31)
-      || (a === 192 && b === 0 && (c === 0 || c === 2))
-      || (a === 192 && b === 168)
-      || (a === 192 && b === 88 && c === 99)
-      || (a === 198 && (b === 18 || b === 19))
-      || (a === 198 && b === 51 && c === 100)
-      || (a === 203 && b === 0 && c === 113)
-    );
+    return validateTransportAddress(value, expectedPeerId, addressPolicy).type === 'webrtc-direct';
   } catch {
     return false;
   }
@@ -95,7 +88,8 @@ function selectBindingAddress(
   record: SignedTransportBinding,
   expectedFingerprint: string,
   namespace: string,
-  relayMultiaddr?: string
+  relayMultiaddr?: string,
+  addressPolicy: TransportAddressPolicy = 'public'
 ): { peerId: string; address: ReturnType<typeof multiaddr> } {
   if (record.binding.network_namespace !== namespace) {
     throw new Error('Transport binding belongs to a different network namespace');
@@ -125,7 +119,7 @@ function selectBindingAddress(
       && Date.parse(candidate.expires_at) > now);
   const lease = activeLeases
     .filter((candidate) => candidate.address.includes('/webrtc-direct/')
-      && isPublicWebRtcDirectAddress(candidate.address))
+      && isDialableWebRtcDirectAddress(candidate.address, peerId, addressPolicy))
     .sort((a, b) => Date.parse(b.expires_at) - Date.parse(a.expires_at))[0]
     ?? (relayPrefix
       ? activeLeases
@@ -146,6 +140,81 @@ function selectBindingAddress(
   return { peerId, address };
 }
 
+const PEER_SESSION_BINDING_HANDSHAKE = 'MYCELIUM_BINDING_HANDSHAKE';
+const PEER_SESSION_HANDSHAKE_TIMEOUT_MS = 10_000;
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+async function sendBindingHandshake(
+  channel: Libp2pDataChannelAdapter,
+  record: SignedTransportBinding
+): Promise<void> {
+  channel.send(JSON.stringify({ type: PEER_SESSION_BINDING_HANDSHAKE, binding: record }));
+}
+
+function waitForBindingHandshake(
+  channel: Libp2pDataChannelAdapter,
+  transportPeerId: string,
+  namespace: string,
+  relayMultiaddr: string | undefined,
+  addressPolicy: TransportAddressPolicy,
+  expectedFingerprint?: string
+): Promise<SignedTransportBinding> {
+  return new Promise((resolve, reject) => {
+    const previousHandler = channel.onmessage;
+    let settled = false;
+    const finish = (error?: Error, record?: SignedTransportBinding) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      removeCloseListener();
+      channel.onmessage = previousHandler;
+      if (error) reject(error);
+      else resolve(record!);
+    };
+    const timer = setTimeout(() => {
+      finish(new Error('Timed out waiting for the signed Mycelium transport-binding handshake'));
+    }, PEER_SESSION_HANDSHAKE_TIMEOUT_MS);
+    const removeCloseListener = channel.addCloseListener(() => {
+      finish(new Error('Peer session closed before its signed transport-binding handshake completed'));
+    });
+    channel.onmessage = ((event: MessageEvent) => {
+      void (async () => {
+        try {
+          const message = JSON.parse(String(event.data)) as unknown;
+          if (!isRecord(message)
+            || Object.keys(message).sort().join(',') !== 'binding,type'
+            || message.type !== PEER_SESSION_BINDING_HANDSHAKE) {
+            throw new Error('Peer session did not begin with a signed transport-binding handshake');
+          }
+          const verified = await verifyTransportBinding(message.binding, {
+            namespace,
+            highestSeenRevision: -1
+          });
+          if (verified.binding.peer_id !== transportPeerId) {
+            throw new Error('Signed transport binding does not match the authenticated libp2p Peer ID');
+          }
+          if (expectedFingerprint && verified.binding.mycelium_fingerprint !== expectedFingerprint) {
+            throw new Error('Signed transport binding does not match the expected Mycelium identity');
+          }
+          selectBindingAddress(
+            verified,
+            verified.binding.mycelium_fingerprint,
+            namespace,
+            relayMultiaddr,
+            addressPolicy
+          );
+          finish(undefined, verified);
+        } catch (error) {
+          finish(error instanceof Error ? error : new Error(String(error)));
+        }
+      })();
+    }) as RTCDataChannel['onmessage'];
+  });
+}
+
 export class BrowserLibp2pPeerSessionAdapter {
   private readonly namespace: string;
   private readonly protocol: string;
@@ -153,6 +222,7 @@ export class BrowserLibp2pPeerSessionAdapter {
   private readonly maxSessions: number;
   private readonly sessions = new Map<string, Libp2pDataChannelAdapter>();
   private readonly pendingPeers = new Set<string>();
+  private readonly closingConnections = new Map<string, Promise<void>>();
   private pendingOutbound = 0;
   private started = false;
   private readonly localPeerId: string;
@@ -160,7 +230,7 @@ export class BrowserLibp2pPeerSessionAdapter {
   constructor(
     private readonly node: Libp2p,
     private readonly relayMultiaddr?: string,
-    options: BrowserLibp2pPeerSessionAdapterOptions = {}
+    private readonly options: BrowserLibp2pPeerSessionAdapterOptions = {}
   ) {
     if (relayMultiaddr?.trim()) parseSecureRelayAddress(relayMultiaddr);
     this.localPeerId = node.peerId.toString();
@@ -194,7 +264,8 @@ export class BrowserLibp2pPeerSessionAdapter {
           return;
         }
 
-        if (this.sessions.has(transportPeerId) || this.pendingPeers.has(transportPeerId)
+        if (this.closingConnections.has(transportPeerId)
+          || this.sessions.has(transportPeerId) || this.pendingPeers.has(transportPeerId)
           || this.sessions.size + this.pendingOutbound >= this.maxSessions) {
           stream.abort(new Error('Mycelium peer-session capacity reached or duplicate session received'));
           return;
@@ -202,10 +273,21 @@ export class BrowserLibp2pPeerSessionAdapter {
 
         const channel = new Libp2pDataChannelAdapter(stream);
         this.trackSession(transportPeerId, channel, connection);
+        channel.activate();
 
         try {
-          await onIncoming(transportPeerId, channel, connection);
-          channel.activate();
+          const remoteBinding = await waitForBindingHandshake(
+            channel,
+            transportPeerId,
+            this.namespace,
+            this.relayMultiaddr,
+            this.options.addressPolicy ?? 'public'
+          );
+          const localBinding = this.options.getLocalBinding?.();
+          if (!localBinding) throw new Error('Local signed transport binding is unavailable for the peer-session handshake');
+          await sendBindingHandshake(channel, localBinding);
+          await this.options.onAuthenticatedBinding?.(remoteBinding);
+          await onIncoming(transportPeerId, channel, connection, remoteBinding);
         } catch (error) {
           channel.close();
           await connection.close().catch(() => {});
@@ -220,7 +302,8 @@ export class BrowserLibp2pPeerSessionAdapter {
   async connect(
     record: SignedTransportBinding,
     expectedMyceliumFingerprint: string,
-    manager: PeerConnectionManager
+    manager: PeerConnectionManager,
+    forceInitiator = false
   ): Promise<Libp2pDataChannelAdapter> {
     if (!this.started) throw new Error('Libp2p peer-session adapter has not been started');
     if (this.sessions.size + this.pendingOutbound >= this.maxSessions) {
@@ -236,12 +319,14 @@ export class BrowserLibp2pPeerSessionAdapter {
       verifiedRecord,
       expectedMyceliumFingerprint,
       this.namespace,
-      this.relayMultiaddr
+      this.relayMultiaddr,
+      this.options.addressPolicy ?? 'public'
     );
+    await this.waitForClosingConnection(peerId);
     if (this.sessions.has(peerId) || this.pendingPeers.has(peerId)) {
       throw new Error('A libp2p peer session already exists or is being opened for this transport Peer ID');
     }
-    if (!address.toString().includes('/webrtc-direct/') && !this.shouldInitiate(peerId)) {
+    if (!forceInitiator && !address.toString().includes('/webrtc-direct/') && !this.shouldInitiate(peerId)) {
       throw new Error('The remote transport Peer ID is the designated dialer for this peer pair');
     }
 
@@ -262,6 +347,20 @@ export class BrowserLibp2pPeerSessionAdapter {
 
       channel = new Libp2pDataChannelAdapter(stream);
       this.trackSession(authenticatedPeerId, channel, connection);
+      channel.activate();
+      const localBinding = this.options.getLocalBinding?.();
+      if (!localBinding) throw new Error('Local signed transport binding is unavailable for the peer-session handshake');
+      const remoteBindingPromise = waitForBindingHandshake(
+        channel,
+        authenticatedPeerId,
+        this.namespace,
+        this.relayMultiaddr,
+        this.options.addressPolicy ?? 'public',
+        expectedMyceliumFingerprint
+      );
+      await sendBindingHandshake(channel, localBinding);
+      const remoteBinding = await remoteBindingPromise;
+      await this.options.onAuthenticatedBinding?.(remoteBinding);
       manager.attachExternalDataChannel(expectedMyceliumFingerprint, channel);
       return channel;
     } catch (error) {
@@ -282,12 +381,17 @@ export class BrowserLibp2pPeerSessionAdapter {
     } finally {
       for (const channel of this.sessions.values()) channel.close();
       this.sessions.clear();
+      await Promise.all([...this.closingConnections.values()]);
       this.pendingPeers.clear();
     }
   }
 
   get activeSessionCount(): number {
     return this.sessions.size;
+  }
+
+  hasSessionForTransportPeer(transportPeerId: string): boolean {
+    return this.sessions.has(transportPeerId) || this.pendingPeers.has(transportPeerId);
   }
 
   get localTransportPeerId(): string {
@@ -299,6 +403,11 @@ export class BrowserLibp2pPeerSessionAdapter {
     // If the remote peer advertises one, the browser must initiate regardless
     // of Peer ID ordering; transport-ID election is for symmetric relay paths.
     return remoteHasDirectListener || this.localPeerId < remoteTransportPeerId;
+  }
+
+  private async waitForClosingConnection(transportPeerId: string): Promise<void> {
+    const closing = this.closingConnections.get(transportPeerId);
+    if (closing) await closing;
   }
 
   private trackSession(
@@ -315,8 +424,18 @@ export class BrowserLibp2pPeerSessionAdapter {
       // connection after its only application stream closes can leave a stale
       // muxer in the connection manager, especially when the remote browser reloads.
       if (connection.status === 'open') {
-        void connection.close().catch(() => {
-          connection.abort(new Error('Closed libp2p connection after its Mycelium session ended'));
+        const closing = (async () => {
+          try {
+            await connection.close();
+          } catch {
+            connection.abort(new Error('Closed libp2p connection after its Mycelium session ended'));
+          }
+        })();
+        this.closingConnections.set(transportPeerId, closing);
+        void closing.finally(() => {
+          if (this.closingConnections.get(transportPeerId) === closing) {
+            this.closingConnections.delete(transportPeerId);
+          }
         });
       }
     });

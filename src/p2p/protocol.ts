@@ -19,6 +19,7 @@ export type MyceliumPacketType =
   | 'POST_REQUEST'
   | 'OBJECT_STORE'
   | 'OBJECT_BATCH'
+  | 'DM_DELIVERY_ACK'
   | 'FIND'
   | 'FIND_RESPONSE'
   | 'DISCOVERY_PUBLISH'
@@ -28,6 +29,8 @@ export type MyceliumPacketType =
   | 'PEER_POOL_RESULT'
   | 'POPULAR_PEERS_GET'
   | 'POPULAR_PEERS_RESULT'
+  | 'PEER_INTRODUCTIONS_REQUEST'
+  | 'PEER_INTRODUCTIONS_RESPONSE'
   | 'ERROR';
 
 export interface MyceliumPacket {

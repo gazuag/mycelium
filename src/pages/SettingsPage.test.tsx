@@ -38,6 +38,8 @@ describe('SettingsPage', () => {
         onExportIdentity={vi.fn()}
         onExportLocalObservations={vi.fn(async () => {})}
         onImportIdentity={vi.fn()}
+        onImportManualBinding={vi.fn(async () => 'Imported locally.')}
+        onExportManualBinding={vi.fn(async () => '{}')}
         onCreateIdentity={vi.fn()}
         onClearIdentity={vi.fn()}
       />
@@ -95,6 +97,13 @@ describe('SettingsPage', () => {
     expect(markup).toContain('10 MiB hard client-side download cap');
     expect(markup).toContain('Storage used: 12.35 MB of 500 MB (2.5%).');
     expect(markup).toContain('Identity management');
+    expect(markup).toContain('Bootstrap bindings');
+    expect(markup).toContain('aria-label="Signed transport binding JSON to import"');
+    expect(markup).toContain('>Import signed binding</button>');
+    expect(markup).toContain('>Choose JSON file</button>');
+    expect(markup).toContain('>Export my signed binding</button>');
+    expect(markup).toContain('Imported bindings are stored as local candidates, not contacts');
+    expect(markup).toContain('requires the opt-in libp2p runtime');
     expect(markup).toContain('aria-label="Export passphrase"');
     expect(markup).toContain('aria-label="Import passphrase"');
     expect(markup).toContain('>Export Identity</button>');

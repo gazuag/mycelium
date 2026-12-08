@@ -6,6 +6,7 @@ import { createLibp2p } from 'libp2p'
 import { deriveFingerprint, importPrivateKey, exportPrivateKey, exportPublicKey, generateIdentityKeyPair, signStringWithKey, verifySignedString } from '/src/crypto/identity.ts'
 import { signTransportBinding, transportBindingFingerprint, verifyTransportBinding } from '/src/crypto/transport-binding.ts'
 import { handleTransportBindingResult, publishTransportBinding } from '/src/services/transport-binding-discovery.ts'
+import { fetchBootstrapSources } from '/src/services/bootstrap-sources.ts'
 import { BrowserLibp2pTransport } from '/src/p2p/browser-libp2p-transport.ts'
 import { canonicalize, buildPacket } from '/src/p2p/protocol.ts'
 import { createSignedObject, validateObject } from '/src/object-layer/envelope.ts'
@@ -68,22 +69,40 @@ window.__prepare = async ({ discovery, pythonPeer }) => {
   })
   const started = await transport.start(socket)
   const peerId = started.peerId
-  // Browsers do not expose a public UDP WebRTC Direct listener. This signed,
-  // non-dialable placeholder authorizes the browser Peer ID at Python without
-  // falsely advertising that Python can initiate a direct connection to it.
-  const address = `/ip4/8.8.8.8/tcp/41000/p2p/${peerId}`
+  // Browsers do not expose a public UDP WebRTC Direct listener. Use a valid
+  // relay-shaped lease: Python authenticates the binding but never dials relay leases.
+  const address = `/dns4/discover.unfilter.ing/tcp/9443/tls/ws/p2p/12D3KooWJVXXUcMCnAYhCSSTw8bdJ2KcYNg22kpeMuktXWiU45ie/p2p-circuit/webrtc/p2p/${peerId}`
   const record = await publishBrowserBinding(socket, identity, peerId, address)
-  window.__sessionTest = { socket, transport, identity, peerId, record, pythonFingerprint: pythonPeer.fingerprint }
-  return { fingerprint, peerId, revision: record.binding.revision }
+  window.__sessionTest = { socket, transport, identity, peerId, record, pythonFingerprint: pythonPeer.fingerprint, pythonPeerId: pythonPeer.peerId }
+  return { fingerprint, peerId, revision: record.binding.revision, record }
 }
 
-window.__connect = async ({ pythonPeer }) => {
+window.__connect = async ({ pythonPeer, bootstrapSource }) => {
   const state = window.__sessionTest
   if (!state) throw new Error('browser transport was not prepared')
-  const bindings = await state.transport.fetchBindingsForContacts(state.socket, [pythonPeer.fingerprint])
-  const records = bindings.get(pythonPeer.fingerprint) ?? []
-  const record = records.find((candidate) => candidate.binding.peer_id === pythonPeer.peerId)
-  if (!record) throw new Error('production binding lookup returned no Python transport record')
+  let record
+  let bootstrapSourceRecordFetched = false
+  if (bootstrapSource) {
+    // Deliberately close browser discovery before fetching the Python candidate.
+    // This proves the browser can obtain the peer record from the signed source.
+    if (state.socket.readyState === WebSocket.OPEN) state.socket.close()
+    const sourceResult = await fetchBootstrapSources({
+      namespace: 'mycelium:mainnet',
+      endpoints: [bootstrapSource]
+    })
+    record = sourceResult.fetched.find((candidate) =>
+      candidate.binding.mycelium_fingerprint === pythonPeer.fingerprint
+        && candidate.binding.peer_id === pythonPeer.peerId
+    )
+    if (!record) throw new Error('signed HTTPS-source adapter returned no Python transport record')
+    state.lastBootstrapSourceResult = sourceResult
+    bootstrapSourceRecordFetched = true
+  } else {
+    const bindings = await state.transport.fetchBindingsForContacts(state.socket, [pythonPeer.fingerprint])
+    const records = bindings.get(pythonPeer.fingerprint) ?? []
+    record = records.find((candidate) => candidate.binding.peer_id === pythonPeer.peerId)
+    if (!record) throw new Error('discovery lookup returned no Python transport record')
+  }
   const verified = await verifyTransportBinding(record, {
     namespace: 'mycelium:mainnet',
     highestSeenRevision: -1
@@ -110,7 +129,9 @@ window.__connect = async ({ pythonPeer }) => {
     }
   })
   const relayAddress = '/dns4/discover.unfilter.ing/tcp/9443/tls/ws/p2p/12D3KooWJVXXUcMCnAYhCSSTw8bdJ2KcYNg22kpeMuktXWiU45ie'
-  const adapter = new BrowserLibp2pPeerSessionAdapter(dialNode, relayAddress)
+  const adapter = new BrowserLibp2pPeerSessionAdapter(dialNode, relayAddress, {
+    getLocalBinding: () => state.record
+  })
   await adapter.start(async () => { throw new Error('unexpected inbound test session') })
 
   let manager
@@ -219,6 +240,7 @@ window.__connect = async ({ pythonPeer }) => {
       pythonTransportPeerId: pythonPeer.peerId,
       remoteAddress: pythonPeer.address,
       selectedSignedAddress: lease.address,
+      bootstrapSourceRecordFetched,
       direct: true,
       pythonProfileSignatureVerified: remoteProfile.signatureValid,
       pythonFingerprint: remoteProfile.fingerprint,
@@ -329,6 +351,13 @@ window.__finishObjectTransport = async () => {
   }
 }
 
+window.__reopenDiscovery = async ({ discovery }) => {
+  const state = window.__sessionTest
+  if (!state) throw new Error('browser transport was not prepared')
+  state.socket = await openDiscovery(discovery)
+  return { readyState: state.socket.readyState }
+}
+
 window.__disconnect = async () => {
   const state = window.__sessionTest
   if (!state) return
@@ -337,6 +366,20 @@ window.__disconnect = async () => {
   await state.adapter?.stop()
   state.adapter = null
   state.channel = null
+  // The adapter closes the underlying libp2p connection asynchronously when a
+  // session ends. Wait for that close before dialing the same peer again.
+  const node = state.transport.getNode()
+  const deadline = Date.now() + 5_000
+  while (Date.now() < deadline && node.getConnections().some(
+    (connection) => connection.remotePeer.toString() === state.pythonPeerId
+  )) {
+    await new Promise((resolve) => setTimeout(resolve, 25))
+  }
+  if (node.getConnections().some(
+    (connection) => connection.remotePeer.toString() === state.pythonPeerId
+  )) {
+    throw new Error('timed out waiting for the previous libp2p connection to close')
+  }
 }
 
 window.__stop = async () => {
@@ -344,7 +387,7 @@ window.__stop = async () => {
   if (!state) return
   try { state.manager?.closeConnection() } catch {}
   try { await state.adapter?.stop() } catch {}
-  try { await state.transport.stop() } finally { state.socket.close() }
+  try { await state.transport.stop() } finally { state.socket?.close() }
   window.__sessionTest = null
 }
 output.textContent = 'ready'

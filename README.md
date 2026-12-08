@@ -154,7 +154,7 @@ production runtime selection.
 
 Direct-only Node peer tests are also available. Run `npm run test:libp2p-vps-local` to exercise the actual browser app against an isolated Node WebRTC Direct peer on the same machine, without a relay or production services.
 
-Run `npm run test:libp2p-vps` to run the same direct-only browser test against the isolated Google VPS on UDP 43091. Set `VPS_PUBLIC_IP` and `VPS_ALLOWED_SOURCE_IP`, and restrict temporary UDP ingress to the Mac public IPv4 /32.
+Run `npm run test:libp2p-vps` to run the same direct-only browser test against the isolated Google VPS on UDP 43091. Set `VPS_PUBLIC_IP` and `VPS_ALLOWED_SOURCE_IP`, and restrict temporary UDP ingress to the Mac public IPv4 /32. Add `--mobile` to expose a temporary production build and isolated WSS discovery endpoint through Cloudflare Quick Tunnels for phones on the same Wi-Fi.
 
 ## Testing with two browser windows or devices
 

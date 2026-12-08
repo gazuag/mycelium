@@ -144,6 +144,26 @@ describe('profile metadata authentication', () => {
     expect(updatePeerProfile).not.toHaveBeenCalled();
   });
 
+  it('rejects a correctly signed profile when its full key differs from the verified transport binding key', async () => {
+    const { packet, peerId, metadata } = await createSignedProfileUpdate();
+    const otherPair = await generateIdentityKeyPair();
+    const expectedBindingKey = await exportPublicKey(otherPair.publicKey);
+    const onAuthenticated = vi.fn();
+    const onRejected = vi.fn();
+
+    await expect(dispatchAuthenticatedProfileMetadata(
+      peerId,
+      packet,
+      onAuthenticated,
+      onRejected,
+      expectedBindingKey
+    )).resolves.toBe(false);
+
+    expect(metadata.publicKey).not.toBe(expectedBindingKey);
+    expect(onAuthenticated).not.toHaveBeenCalled();
+    expect(onRejected).toHaveBeenCalledWith('transport-binding-public-key-mismatch');
+  });
+
   it('reports a safe rejection reason to the caller', async () => {
     const { packet, peerId } = await createSignedProfileUpdate({ sequence: undefined });
     const onRejected = vi.fn();

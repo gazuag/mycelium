@@ -890,6 +890,115 @@ class DiscoveryObjectServerTests(unittest.TestCase):
             self.server.clients.clear()
             self.server.clients.update(original_clients)
 
+    def test_registration_rejects_duplicate_active_peer_without_rerouting_signals(self):
+        original_clients = self.server.clients.copy()
+        original_pending_signals = self.server.pending_signals.copy()
+        peer_id = '00:00:00:00:00:00:00:01'
+        sender_id = '00:00:00:00:00:00:00:02'
+        original_socket = FakeWebSocket()
+        rejected_socket = IncomingSignalWebSocket([
+            {'type': 'register', 'id': peer_id},
+            {
+                'type': 'offer',
+                'from': peer_id,
+                'to': sender_id,
+                'payload': {
+                    'type': 'offer',
+                    'sdp': 'v=0\r\n',
+                    'negotiationId': 'rejected-offer',
+                },
+            },
+        ])
+        queued_signal = json.dumps({
+            'type': 'offer',
+            'from': sender_id,
+            'to': peer_id,
+            'payload': {
+                'type': 'offer',
+                'sdp': 'v=0\r\n',
+                'negotiationId': 'queued-offer',
+            },
+        })
+        later_signal = {
+            'type': 'offer',
+            'from': sender_id,
+            'to': peer_id,
+            'payload': {
+                'type': 'offer',
+                'sdp': 'v=0\r\n',
+                'negotiationId': 'later-offer',
+            },
+        }
+        sender_socket = IncomingSignalWebSocket([
+            {'type': 'register', 'id': sender_id},
+            later_signal,
+        ])
+        try:
+            self.server.clients.clear()
+            self.server.pending_signals.clear()
+            self.server.clients[peer_id] = original_socket
+            self.server.pending_signals[peer_id] = [(self.server.time.monotonic(), queued_signal)]
+
+            asyncio.run(self.server.handle_client(rejected_socket))
+
+            self.assertIs(self.server.clients[peer_id], original_socket)
+            self.assertEqual(self.server.pending_signals[peer_id][0][1], queued_signal)
+            self.assertEqual(rejected_socket.messages, [{
+                'type': 'register-result',
+                'ok': False,
+                'error': 'peer-id-already-registered',
+            }])
+
+            asyncio.run(self.server.handle_client(sender_socket))
+            self.assertEqual(
+                [message for message in original_socket.messages if message.get('type') == 'offer'],
+                [later_signal],
+            )
+            self.assertFalse(any(
+                message.get('type') == 'offer'
+                for message in rejected_socket.messages
+            ))
+        finally:
+            self.server.clients.clear()
+            self.server.clients.update(original_clients)
+            self.server.pending_signals.clear()
+            self.server.pending_signals.update(original_pending_signals)
+
+    def test_registration_replaces_closed_stale_peer_socket(self):
+        original_clients = self.server.clients.copy()
+        original_pending_signals = self.server.pending_signals.copy()
+        peer_id = '00:00:00:00:00:00:00:01'
+        stale_socket = FakeWebSocket()
+        stale_socket.open = False
+        replacement_socket = IncomingSignalWebSocket([{'type': 'register', 'id': peer_id}])
+        queued_signal = json.dumps({'type': 'offer', 'negotiationId': 'queued'})
+        registered_sockets = []
+        original_broadcast_peer_list = self.server.broadcast_peer_list
+
+        async def observe_registration():
+            registered_sockets.append(self.server.clients.get(peer_id) is replacement_socket)
+            await original_broadcast_peer_list()
+
+        try:
+            self.server.clients.clear()
+            self.server.pending_signals.clear()
+            self.server.clients[peer_id] = stale_socket
+            self.server.pending_signals[peer_id] = [(self.server.time.monotonic(), queued_signal)]
+            with patch.object(self.server, 'broadcast_peer_list', observe_registration):
+                asyncio.run(self.server.handle_client(replacement_socket))
+        finally:
+            self.server.clients.clear()
+            self.server.clients.update(original_clients)
+            self.server.pending_signals.clear()
+            self.server.pending_signals.update(original_pending_signals)
+
+        self.assertTrue(registered_sockets[0])
+        self.assertIn({
+            'type': 'peer-list',
+            'peers': [peer_id],
+        }, replacement_socket.messages)
+        self.assertIn({'type': 'offer', 'negotiationId': 'queued'}, replacement_socket.messages)
+
     def test_signalling_validation_matches_shared_cross_language_fixtures(self):
         fixture_path = (
             Path(__file__).resolve().parents[1]
