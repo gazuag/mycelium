@@ -231,11 +231,14 @@ evidence category to avoid summing correlated object and FIND evidence.
 - Configure `main` as the production branch and enable Preview builds for other branches, including `dev`. Complete Cloudflare's one-time Worker Previews setup before relying on Preview builds for an existing Worker.
 - Set `VITE_METERED_APP_DOMAIN` and `VITE_METERED_API_KEY` as Workers Build variables for both production and Preview builds. They are inputs to Vite and are embedded in the generated frontend bundle; Wrangler runtime variables do not replace them.
 - Preview deployments are independently addressable through their Cloudflare `workers.dev` Preview URLs. This repository does not configure `dev.unfilter.ing`; if that hostname is desired, enable it for Preview traffic only in the Cloudflare dashboard, without enabling it for production.
+- The `dev` branch uses a separate signalling/discovery database, namespace, and Circuit Relay v2 identity. Configure the branch's Preview build variables as described in [docs/dev-environment.md](docs/dev-environment.md); do not reuse the production endpoint or namespace.
+- The dev backend uses separate TCP ports on the existing discovery host, so no additional Cloudflare port or DNS configuration is required.
 
 ## Server configuration
 
 - The frontend defaults to `wss://discover.unfilter.ing:8443` for signalling and discovery.
 - Set `VITE_SIGNAL_SERVER_URL` in the local Vite environment to override the signalling/discovery WebSocket. Vite injects this value into `globalThis.VITE_SIGNAL_SERVER_URL`; if unset, the frontend uses `wss://discover.unfilter.ing:8443`. Use a separate local discovery database and endpoint for isolated network testing.
+- The generated CSP `connect-src` follows `VITE_SIGNAL_SERVER_URL` (or the production default) and adds the configured Circuit Relay origin. This avoids granting a dev build access to the production signalling endpoint when the Preview variable is set.
 - `VITE_LIBP2P_RUNTIME_ENABLED` defaults to `false`. Keep it disabled unless deliberately testing the experimental transport. `VITE_LIBP2P_NETWORK_NAMESPACE` defaults to `mycelium:mainnet`; use a distinct value for isolated test networks so their signed bindings cannot mix with production discovery.
 - `VITE_LIBP2P_RELAY_MULTIADDR` is an optional secure WSS Circuit Relay v2 multiaddr used for browser connection setup. The app validates it and still rejects application sessions that are not direct WebRTC connections.
 
