@@ -19,3 +19,9 @@ ENVIRONMENT = "preview"
 pattern = "unfilter.ing"
 custom_domain = true
 previews_enabled = true
+
+
+[observability.logs]
+enabled = true
+invocation_logs = true
+persist = true
