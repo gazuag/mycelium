@@ -3497,6 +3497,7 @@ function App() {
         author_connected: true,
         limit: 50
       },
+      onValidatedObject: (peerId, object) => observeValidatedObjectSupply(peerId, object, addLog),
       timeoutMs: 5000
     });
     const peerIds = await storeDiscoveredIdentityProfiles(store, result.objects, localIdentity.id);
@@ -5873,6 +5874,7 @@ function App() {
               transport: findTransport,
               sender: identityRef.current.id,
               criteria: { object_type: 'mycelium.post', created_after: createdAfter, limit: 200, order: 'created_at_desc' },
+              onValidatedObject: (peerId, object) => observeValidatedObjectSupply(peerId, object, addLog),
               fanout: 4,
               timeoutMs: 7000,
               graceMs: 1000
@@ -5881,6 +5883,7 @@ function App() {
               transport: findTransport,
               sender: identityRef.current.id,
               criteria: { object_type: 'mycelium.recommendation', created_after: createdAfter, limit: 200, order: 'created_at_desc' },
+              onValidatedObject: (peerId, object) => observeValidatedObjectSupply(peerId, object, addLog),
               fanout: 4,
               timeoutMs: 7000,
               graceMs: 1000

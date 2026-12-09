@@ -489,6 +489,23 @@ test('four independent browser peers record and export local topology observatio
     ).toBe(authorObjectId);
     const authorObject = (await readObservationStores(author.page)).objects.find((object) => object.object_id === authorObjectId);
     expect(authorObject?.author).toBeTruthy();
+
+    const discoverContent = `Stage A P2P Discover post ${createHash('sha256').update(`${Date.now()}:${author.identityId}`).digest('hex').slice(0, 12)}`;
+    await submitPost(author.page, discoverContent);
+    await expect.poll(
+      () => author.page.evaluate((content) => window.__MYCELIUM_E2E__?.objectIdForPost(content) ?? null, discoverContent),
+      { timeout: 30_000, message: 'Author UI did not create its P2P Discover test post' }
+    ).not.toBeNull();
+    const discoverObjectId = await author.page.evaluate(
+      (content) => window.__MYCELIUM_E2E__?.objectIdForPost(content) ?? null,
+      discoverContent
+    );
+    expect(discoverObjectId).toBeTruthy();
+    await expect.poll(
+      () => cache.page.evaluate((content) => window.__MYCELIUM_E2E__?.objectIdForPost(content) ?? null, discoverContent),
+      { timeout: 30_000, message: 'The connected cache did not receive the P2P Discover test post' }
+    ).toBe(discoverObjectId);
+
     exportsByPeer.set('peer-d', await exportObservations(author.page, join(outputDirectory, 'peer-d-observations.json')));
 
     const origin = await create('peer-a');
@@ -529,6 +546,26 @@ test('four independent browser peers record and export local topology observatio
     }).toContainEqual(expect.objectContaining({
       supplier_peer_id: cache.identityId,
       object_id: authorObjectId,
+      object_author: authorObject?.author,
+      validated: true
+    }));
+
+    expect((await readObservationStores(origin.page)).objects.some((object) => object.object_id === discoverObjectId)).toBe(false);
+    await origin.page.evaluate(async () => {
+      const api = window.__MYCELIUM_E2E__;
+      if (!api) throw new Error('Development-only Mycelium test API is unavailable');
+      await api.fetchP2PDiscovery();
+    });
+    await expect.poll(
+      () => origin.page.evaluate((content) => window.__MYCELIUM_E2E__?.objectIdForPost(content) ?? null, discoverContent),
+      { timeout: 15_000, message: 'P2P Discover did not retrieve the post from the connected cache' }
+    ).toBe(discoverObjectId);
+    await expect.poll(async () => (await readObservationStores(origin.page)).observations.object_supply_observations, {
+      timeout: 10_000,
+      message: 'P2P Discover FIND response was not recorded as an object supply'
+    }).toContainEqual(expect.objectContaining({
+      supplier_peer_id: cache.identityId,
+      object_id: discoverObjectId,
       object_author: authorObject?.author,
       validated: true
     }));

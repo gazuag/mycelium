@@ -139,6 +139,47 @@ async function waitForAppOffline(page, label) {
   return state.identityId
 }
 
+async function waitForObjectSupplyObservation(page, objectId, supplierPeerId) {
+  await page.waitForFunction(async ({ objectId, supplierPeerId }) => {
+    const db = await new Promise((resolve, reject) => {
+      const request = indexedDB.open('mycelium_p2p')
+      request.onsuccess = () => resolve(request.result)
+      request.onerror = () => reject(request.error)
+    })
+    if (!db.objectStoreNames.contains('object_supply_observations')) {
+      db.close()
+      return false
+    }
+    const records = await new Promise((resolve, reject) => {
+      const request = db.transaction('object_supply_observations', 'readonly')
+        .objectStore('object_supply_observations').getAll()
+      request.onsuccess = () => resolve(request.result)
+      request.onerror = () => reject(request.error)
+    })
+    db.close()
+    return records.some(record => record.object_id === objectId
+      && record.supplier_peer_id === supplierPeerId
+      && record.validated === true
+      && record.object_author_verified === true)
+  }, { objectId, supplierPeerId }, { timeout: 15_000 })
+  return page.evaluate(async ({ objectId, supplierPeerId }) => {
+    const db = await new Promise((resolve, reject) => {
+      const request = indexedDB.open('mycelium_p2p')
+      request.onsuccess = () => resolve(request.result)
+      request.onerror = () => reject(request.error)
+    })
+    const records = await new Promise((resolve, reject) => {
+      const request = db.transaction('object_supply_observations', 'readonly')
+        .objectStore('object_supply_observations').getAll()
+      request.onsuccess = () => resolve(request.result)
+      request.onerror = () => reject(request.error)
+    })
+    db.close()
+    return records.find(record => record.object_id === objectId
+      && record.supplier_peer_id === supplierPeerId) ?? null
+  }, { objectId, supplierPeerId })
+}
+
 const headed = process.argv.includes('--headed')
 const reloadCyclesArg = process.argv.find(argument => argument.startsWith('--reload-cycles='))
 const reloadCycles = reloadCyclesArg ? Number(reloadCyclesArg.split('=')[1]) : 1
@@ -675,6 +716,7 @@ try {
       await thirdPage.waitForFunction(objectId =>
         window.__MYCELIUM_E2E__.state().discoveryPostIds.includes(objectId),
       remoteObjectId, { timeout: 30_000 })
+      const supplierObservation = await waitForObjectSupplyObservation(thirdPage, remoteObjectId, peerA)
       const newPeerState = await thirdPage.evaluate(() => window.__MYCELIUM_E2E__.state())
       if (newPeerState.signallingStatus === 'connected') {
         throw new Error('The new browser unexpectedly connected to the discovery server during the outage')
@@ -685,6 +727,7 @@ try {
         connectedWithoutDiscovery: true,
         discoveredPostFromBrowserB: remoteObjectId,
         p2pDiscoverWorked: true,
+        directSupplierObservation: supplierObservation,
         discoveryServerConnected: false
       }
       console.log('PASS: new browser fetched Browser A from the HTTPS signed-binding source, joined with discovery offline, and discovered Browser B content via P2P FIND')
