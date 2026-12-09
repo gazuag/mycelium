@@ -5029,12 +5029,13 @@ function App() {
 
     const socket = signallingSocketRef.current;
     const manager = peerManagersRef.current[fingerprint];
-    if (socket && socket.readyState === WebSocket.OPEN) {
-      if (manager?.isDataChannelOpen()) {
+    if (manager?.isDataChannelOpen()) {
+      if (socket?.readyState === WebSocket.OPEN) {
         await sendPeerMetadata(manager, fingerprint, true);
-      } else {
-        requestPeerOffer(fingerprint, manager, socket);
       }
+      void syncFeedPeer(fingerprint);
+    } else if (socket?.readyState === WebSocket.OPEN) {
+      requestPeerOffer(fingerprint, manager, socket);
       addLog(`Attempting connection to ${fingerprint}`);
     } else if (serverUseModeRef.current === 'peer-only') {
       addLog('Peer added. Peer-only mode cannot establish a new connection without server-assisted signalling.');
@@ -5065,14 +5066,13 @@ function App() {
     });
     const socket = signallingSocketRef.current;
     const manager = peerManagersRef.current[fingerprint];
-    if (socket?.readyState === WebSocket.OPEN && manager) {
-      if (manager.isDataChannelOpen()) {
+    if (manager?.isDataChannelOpen()) {
+      if (socket?.readyState === WebSocket.OPEN) {
         await sendPeerMetadata(manager, fingerprint, updated.followed);
-      } else {
-        requestPeerOffer(fingerprint, manager, socket);
       }
+      if (updated.followed) void syncFeedPeer(fingerprint);
     } else if (socket?.readyState === WebSocket.OPEN) {
-      requestPeerOffer(fingerprint, undefined, socket);
+      requestPeerOffer(fingerprint, manager, socket);
     }
     addLog(`${updated.followed ? 'Following' : 'Unfollowed'} ${updated.fingerprint || updated.publicKey}`);
   }
@@ -5845,13 +5845,13 @@ function App() {
     const socket = signallingSocketRef.current;
     const followedPeers = contactsRef.current.filter((contact) => contact.followed && contact.fingerprint !== identity.id);
 
-    if (!socket || socket.readyState !== WebSocket.OPEN || followedPeers.length === 0) {
-      return;
-    }
+    if (followedPeers.length === 0) return;
 
     for (const contact of followedPeers) {
       const manager = peerManagersRef.current[contact.fingerprint];
-      if ((!manager || !manager.isDataChannelOpen()) && contact.online) {
+      if (socket?.readyState === WebSocket.OPEN
+        && (!manager || !manager.isDataChannelOpen())
+        && contact.online) {
         const channelState = manager?.getDataChannelState() ?? 'missing';
         if (channelState === 'closed' || channelState === 'missing') {
           requestPeerOffer(contact.fingerprint, manager, socket);
@@ -6251,6 +6251,7 @@ function App() {
         ));
         if (Boolean(contact?.followed) !== followed) await handleToggleFollow(peerId);
       },
+      refreshHomeFeed: async () => handleRefreshHomeFeed(),
       identityProfiles: async () => {
         const store = objectStoreRef.current;
         if (!store) throw new Error('Object store is not ready');

@@ -1003,3 +1003,90 @@ test('FIND author_connected returns the responder’s live authenticated identit
     }
   }
 });
+
+
+test('syncs existing feed posts when following an already-connected peer from Settings', async () => {
+  test.setTimeout(120_000);
+  const signalling = await startSignallingServer();
+  let signallingStopped = false;
+  let browserInstance: Browser | undefined;
+  const contexts: BrowserContext[] = [];
+  const diagnostics: BrowserDiagnostics[] = [];
+
+  try {
+    browserInstance = await chromium.launch({ args: ['--ignore-certificate-errors'] });
+    const create = async (label: string) => {
+      const context = await browserInstance!.newContext({ ignoreHTTPSErrors: true });
+      contexts.push(context);
+      const peerDiagnostics = { label, consoleErrors: [], pageErrors: [] };
+      diagnostics.push(peerDiagnostics);
+      return createPeer(context, label, signalling.endpoint, peerDiagnostics);
+    };
+
+    const publisher = await create('publisher');
+    const follower = await create('follower');
+    await waitForPeerConnection(publisher, follower);
+    await signalling.stop();
+    signallingStopped = true;
+
+    const content = `follow-sync-existing-post-${createHash('sha256').update(String(Date.now())).digest('hex').slice(0, 12)}`;
+    const publisherObjectId = await publisher.page.evaluate(async (postContent) => {
+      const api = window.__MYCELIUM_E2E__;
+      if (!api) throw new Error('Development-only Mycelium test API is unavailable');
+      return api.createLocalTestPost(postContent);
+    }, content);
+
+    await expect.poll(
+      () => follower.page.evaluate((postContent) => window.__MYCELIUM_E2E__?.objectIdForPost(postContent) ?? null, content)
+    ).toBeNull();
+
+    // The peer connection is already open, and the follower remains on Settings.
+    await follower.page.evaluate(async (peerId) => {
+      const api = window.__MYCELIUM_E2E__;
+      if (!api) throw new Error('Development-only Mycelium test API is unavailable');
+      await api.followPeer(peerId, true);
+    }, publisher.identityId);
+
+    await expect.poll(
+      () => follower.page.evaluate((postContent) => window.__MYCELIUM_E2E__?.objectIdForPost(postContent) ?? null, content),
+      {
+        timeout: 20_000,
+        message: `Following an already-connected peer should immediately pull its existing feed object; follower logs: ${(await readPeerState(follower.page)).logs.slice(-20).join('\\n')}`
+      }
+    ).toBe(publisherObjectId);
+
+    const laterContent = `follow-sync-offline-refresh-${createHash('sha256').update(`later:${Date.now()}`).digest('hex').slice(0, 12)}`;
+    const laterObjectId = await publisher.page.evaluate(async (postContent) => {
+      const api = window.__MYCELIUM_E2E__;
+      if (!api) throw new Error('Development-only Mycelium test API is unavailable');
+      return api.createLocalTestPost(postContent);
+    }, laterContent);
+    await follower.page.evaluate(async () => {
+      const api = window.__MYCELIUM_E2E__;
+      if (!api) throw new Error('Development-only Mycelium test API is unavailable');
+      await api.refreshHomeFeed();
+    });
+    await expect.poll(
+      () => follower.page.evaluate((postContent) => window.__MYCELIUM_E2E__?.objectIdForPost(postContent) ?? null, laterContent),
+      { timeout: 20_000, message: 'Home refresh should sync an established peer even after signalling is offline' }
+    ).toBe(laterObjectId);
+
+    await follower.page.getByRole('button', { name: 'Home', exact: true }).click({ force: true });
+    await expect(follower.page.locator('.feed-list .post-card').filter({ hasText: content })).toBeVisible();
+    await expect(follower.page.locator('.feed-list .post-card').filter({ hasText: laterContent })).toBeVisible();
+
+    for (const peerDiagnostics of diagnostics) {
+      expect(peerDiagnostics.pageErrors, `${peerDiagnostics.label} uncaught browser errors`).toEqual([]);
+    }
+  } finally {
+    try {
+      await Promise.all(contexts.map((context) => context.close()));
+    } finally {
+      try {
+        await browserInstance?.close();
+      } finally {
+        if (!signallingStopped) await signalling.stop();
+      }
+    }
+  }
+});

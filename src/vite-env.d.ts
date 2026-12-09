@@ -45,6 +45,7 @@ interface MyceliumE2ETestAPI {
     activeAttemptPeerIds: string[];
   }>;
   followPeer(peerId: string, followed: boolean): Promise<void>;
+  refreshHomeFeed(): Promise<void>;
   identityProfiles(): Promise<Array<{ peerId: string; author: string; objectId: string }>>;
   identityProfile(peerId: string): Promise<unknown>;
   cacheIdentityProfile(profile: unknown, peerId: string): Promise<void>;
