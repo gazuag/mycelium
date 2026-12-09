@@ -39,6 +39,14 @@ function readPort(value, fallback) {
   return port;
 }
 
+function readBoundedInteger(value, name, fallback, minimum, maximum) {
+  const parsed = Number(value ?? fallback);
+  if (!Number.isInteger(parsed) || parsed < minimum || parsed > maximum) {
+    throw new Error(name + ' must be an integer between ' + minimum + ' and ' + maximum);
+  }
+  return parsed;
+}
+
 export function readRelayConfig(env = process.env) {
   const bindHost = (env.RELAY_BIND_HOST ?? '0.0.0.0').trim();
   if (isIP(bindHost) !== 4) {
@@ -54,6 +62,8 @@ export function readRelayConfig(env = process.env) {
     bindHost,
     port: readPort(env.RELAY_PORT, '9443'),
     publicHost: publicHost.toLowerCase(),
+    maxReservations: readBoundedInteger(env.RELAY_MAX_RESERVATIONS, 'RELAY_MAX_RESERVATIONS', 25, 1, 10_000),
+    reservationTtlMs: readBoundedInteger(env.RELAY_RESERVATION_TTL_MS, 'RELAY_RESERVATION_TTL_MS', 30 * 60 * 1000, 1_000, 24 * 60 * 60 * 1000),
     tlsCertPath: resolve(requiredValue(env, 'RELAY_TLS_CERT')),
     tlsKeyPath: resolve(requiredValue(env, 'RELAY_TLS_KEY')),
     identityKeyPath: resolve(requiredValue(env, 'RELAY_IDENTITY_KEY_PATH'))
@@ -168,9 +178,9 @@ export async function startRelay({
         maxOutboundHopStreams: 100,
         maxOutboundStopStreams: 100,
         reservations: {
-          maxReservations: 25,
+          maxReservations: config.maxReservations,
           reservationClearInterval: 60_000,
-          reservationTtl: 30 * 60_000,
+          reservationTtl: config.reservationTtlMs,
           defaultDurationLimit: 10 * 60_000,
           defaultDataLimit: 1_048_576n
         }
@@ -193,7 +203,7 @@ export async function startRelay({
       peerId
     });
 
-    logger.log('RELAY_READY peerId=' + peerId);
+    logger.log('RELAY_READY peerId=' + peerId + ' maxReservations=' + config.maxReservations + ' reservationTtlMs=' + config.reservationTtlMs);
     logger.log('RELAY_LISTEN_MULTIADDR=' + actualListenAddress.toString());
     logger.log('RELAY_DIAL_MULTIADDR=' + dialAddress.toString());
     logger.log('Relay exposes Circuit Relay v2 only; no Mycelium application protocol is registered.');

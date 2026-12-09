@@ -8,7 +8,7 @@ The process registers only libp2p Identify and Circuit Relay v2. It has no Mycel
 
 The Ed25519 relay private key is persisted at `RELAY_IDENTITY_KEY_PATH`. Its file is created atomically with mode 0600. The Peer ID therefore remains stable across restarts. A missing key is generated once; a malformed or non-Ed25519 key fails startup rather than silently rotating the relay identity.
 
-The current resource policy intentionally matches the already-tested isolated POC: at most 25 reservations, 30-minute reservation TTL, 10-minute reservation duration, 1 MiB default data limit, and bounded hop-stream counts. These are conservative initial limits, not a substitute for monitoring and abuse response.
+The default resource policy intentionally matches the already-tested isolated POC: at most 25 reservations, 30-minute reservation TTL, 10-minute reservation duration, 1 MiB default data limit, and bounded hop-stream counts. `RELAY_MAX_RESERVATIONS` may override the reservation count with an integer from 1 to 10,000; it defaults to 25. `RELAY_RESERVATION_TTL_MS` may override the TTL with an integer from 1,000 to 86,400,000 milliseconds; it defaults to 1,800,000 (30 minutes). These settings support constrained deployments and isolated capacity tests. Do not increase limits merely to make a failing test pass or shorten the TTL in production without understanding its effect on peer reachability. These are conservative initial limits, not a substitute for monitoring and abuse response.
 
 ## Local development
 

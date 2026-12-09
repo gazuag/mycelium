@@ -211,6 +211,7 @@ async function waitForObjectSupplyObservation(page, objectId, supplierPeerId) {
 }
 
 const headed = process.argv.includes('--headed')
+const reservationRetryTest = process.argv.includes('--reservation-retry-test')
 const reloadCyclesArg = process.argv.find(argument => argument.startsWith('--reload-cycles='))
 const reloadCycles = reloadCyclesArg ? Number(reloadCyclesArg.split('=')[1]) : 1
 const reloadDelayArg = process.argv.find(argument => argument.startsWith('--reload-delay-ms='))
@@ -297,7 +298,10 @@ try {
       cwd: join(root, 'services/libp2p-relay'),
       env: { ...process.env, RELAY_BIND_HOST: '127.0.0.1', RELAY_PORT: String(relayPort),
         RELAY_PUBLIC_HOST: 'localhost', RELAY_TLS_CERT: cert, RELAY_TLS_KEY: key,
-        RELAY_IDENTITY_KEY_PATH: join(temp, 'relay-identity.key') },
+        RELAY_IDENTITY_KEY_PATH: join(temp, 'relay-identity.key'),
+        RELAY_MAX_RESERVATIONS: reservationRetryTest ? '1' : '25',
+        RELAY_RESERVATION_TTL_MS: reservationRetryTest ? '10000' : String(30 * 60 * 1000) },
+
       stdio: ['ignore', 'pipe', 'pipe']
     })
     attachLines(child, 'relay')
@@ -325,7 +329,7 @@ try {
 
   browser = await chromium.launch({ headless: !headed, args: ['--no-sandbox', '--ignore-certificate-errors'] })
   const pages = []
-  for (const label of ['browser-a', 'browser-b']) {
+  const createBrowserPage = async (label) => {
     const context = await browser.newContext({ ignoreHTTPSErrors: true })
     contexts.push(context)
     const page = await context.newPage()
@@ -343,9 +347,58 @@ try {
     page.on('console', message => { if (message.type() === 'error') console.error(`[${label} console]`, message.text()) })
     page.on('pageerror', error => console.error(`[${label} page]`, error.message))
     await page.goto(`http://127.0.0.1:${webPort}/`, { waitUntil: 'domcontentloaded' })
-    pages.push({ label, page })
+    return { label, page }
+  }
+  for (const label of (reservationRetryTest ? ['browser-a'] : ['browser-a', 'browser-b'])) {
+    pages.push(await createBrowserPage(label))
   }
 
+  if (reservationRetryTest) {
+    const peerA = await waitForApp(pages[0].page, pages[0].label)
+    await pages[0].page.waitForFunction(() => window.__MYCELIUM_E2E__.state().logs.some(line => line.includes('binding published')),
+      null, { timeout: 60_000 })
+    console.log('browser-a has the only local relay reservation: ' + peerA)
+
+    pages.push(await createBrowserPage('browser-b'))
+    const peerB = await waitForApp(pages[1].page, pages[1].label)
+    await pages[1].page.waitForFunction(() => {
+      const logs = window.__MYCELIUM_E2E__.state().logs
+      return logs.some(line => line.includes('startup failed')
+        && /RESERVATION_REFUSED|reservation refused|no routable WebRTC multiaddr/i.test(line))
+        && logs.some(line => line.includes('startup will retry'))
+    }, null, { timeout: 45_000 })
+    const blockedState = await pages[1].page.evaluate(() => window.__MYCELIUM_E2E__.state())
+    console.log('browser-b relay-capacity startup failure observed; retry scheduled')
+
+    if (blockedState.logs.some(line => line.includes('binding published'))) {
+      throw new Error('Browser B published a binding before its relay-capacity retry')
+    }
+    await contexts[0].close()
+    contexts.splice(0, 1)
+    await pages[1].page.waitForFunction(() => window.__MYCELIUM_E2E__.state().logs.some(line => line.includes('binding published')),
+      null, { timeout: 45_000 })
+    const recoveredState = await pages[1].page.evaluate(() => window.__MYCELIUM_E2E__.state())
+    const capacityFailureLine = blockedState.logs.find(line => line.includes('startup failed')
+      && /RESERVATION_REFUSED|reservation refused|no routable WebRTC multiaddr/i.test(line))
+    const retryLines = recoveredState.logs.filter(line => line.includes('startup will retry'))
+    const runtimeStarts = recoveredState.logs.filter(line => line.includes('Starting additive browser libp2p transport runtime')).length
+    if (!capacityFailureLine || retryLines.length < 1 || runtimeStarts < 2) {
+      throw new Error('The second browser did not complete a reservation-capacity retry cycle')
+    }
+    if (recoveredState.logs.some(line => line.includes('falling back to WebRTC'))) {
+      throw new Error('The second browser fell back to legacy WebRTC instead of recovering libp2p')
+    }
+    console.log('LIBP2P_RESERVATION_RETRY_PASS ' + JSON.stringify({
+      peerA,
+      peerB,
+      capacityFailure: capacityFailureLine,
+      retryLines,
+      runtimeStarts,
+      recoveredBindingPublished: true,
+      stableIdentity: recoveredState.identityId === peerB,
+      productionServicesUsed: false
+    }))
+  } else {
   if (discoveryStartDelayMs > 0) {
     await Promise.all(pages.map(({ page }) => page.waitForFunction(() => {
       const state = window.__MYCELIUM_E2E__?.state()
@@ -1069,6 +1122,7 @@ try {
     console.log('The two live Mycelium app windows are open. Press Enter here to close them and stop the isolated services.')
     process.stdin.resume()
     await once(process.stdin, 'data')
+  }
   }
 } catch (error) {
   for (const [index, context] of contexts.entries()) {

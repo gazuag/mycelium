@@ -18,6 +18,7 @@
     "deploy:preview": "npx wrangler preview",
     "setup-hooks": "git config core.hooksPath .githooks",
     "test:libp2p-app": "node experiments/app-libp2p-two-browsers/run.mjs --require-direct-ice",
+    "test:libp2p-reservation-retry": "node experiments/app-libp2p-two-browsers/run.mjs --reservation-retry-test",
     "test:bootstrap-cross-runtime": "node experiments/bootstrap-cross-runtime/run.mjs",
     "test:libp2p-mixed": "node experiments/mixed-browser-python-multihop/run.mjs",
     "test:libp2p-vps-local": "node experiments/vps-mycelium-peer/build.mjs && node experiments/app-libp2p-vps/run-local.mjs",

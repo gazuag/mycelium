@@ -41,7 +41,17 @@ test('validates a secure relay configuration and applies the expected defaults',
     assert.equal(config.bindHost, '0.0.0.0');
     assert.equal(config.port, 9443);
     assert.equal(config.publicHost, 'discover.unfilter.ing');
+    assert.equal(config.maxReservations, 25);
+    assert.equal(config.reservationTtlMs, 30 * 60 * 1000);
     assert.equal(config.identityKeyPath, join(directory, 'identity', 'relay.key'));
+
+    const constrained = readRelayConfig({
+      ...validEnv(directory),
+      RELAY_MAX_RESERVATIONS: '1',
+      RELAY_RESERVATION_TTL_MS: '10000'
+    });
+    assert.equal(constrained.maxReservations, 1);
+    assert.equal(constrained.reservationTtlMs, 10_000);
   });
 });
 
@@ -53,6 +63,12 @@ test('rejects unsafe or malformed relay configuration', async () => {
     assert.throws(() => readRelayConfig({ ...env, RELAY_PUBLIC_HOST: 'https://bad.example' }), /DNS hostname/);
     assert.throws(() => readRelayConfig({ ...env, RELAY_TLS_CERT: '' }), /RELAY_TLS_CERT/);
     assert.throws(() => readRelayConfig({ ...env, RELAY_IDENTITY_KEY_PATH: '' }), /RELAY_IDENTITY_KEY_PATH/);
+    assert.throws(() => readRelayConfig({ ...env, RELAY_MAX_RESERVATIONS: '0' }), /RELAY_MAX_RESERVATIONS/);
+    assert.throws(() => readRelayConfig({ ...env, RELAY_MAX_RESERVATIONS: '10001' }), /RELAY_MAX_RESERVATIONS/);
+    assert.throws(() => readRelayConfig({ ...env, RELAY_MAX_RESERVATIONS: 'many' }), /RELAY_MAX_RESERVATIONS/);
+    assert.throws(() => readRelayConfig({ ...env, RELAY_RESERVATION_TTL_MS: '999' }), /RELAY_RESERVATION_TTL_MS/);
+    assert.throws(() => readRelayConfig({ ...env, RELAY_RESERVATION_TTL_MS: '86400001' }), /RELAY_RESERVATION_TTL_MS/);
+    assert.throws(() => readRelayConfig({ ...env, RELAY_RESERVATION_TTL_MS: 'forever' }), /RELAY_RESERVATION_TTL_MS/);
   });
 });
 
