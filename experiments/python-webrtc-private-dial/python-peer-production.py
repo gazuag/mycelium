@@ -36,6 +36,7 @@ async def main():
         libp2p_listen_host=listen_host, libp2p_port=listen_port,
         libp2p_advertise_ip=advertise_ip,
         libp2p_relay_multiaddr=relay_multiaddr,
+        network_namespace=namespace,
     )
     socket = None
     reader = None

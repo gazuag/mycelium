@@ -446,6 +446,17 @@ class TestBootstrapPeer(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(defaults.libp2p_enabled)
         self.assertEqual(defaults.libp2p_listen_host, "127.0.0.1")
         self.assertEqual(defaults.libp2p_port, 0)
+        self.assertEqual(defaults.network_namespace, "mycelium:mainnet")
+
+        with patch.dict(os.environ, {"MYCELIUM_NETWORK_NAMESPACE": "mycelium:isolated-test"}, clear=True), patch(
+            "sys.argv", ["peer"]
+        ):
+            self.assertEqual(parse_args().network_namespace, "mycelium:isolated-test")
+
+        with patch.dict(os.environ, {}, clear=True), patch(
+            "sys.argv", ["peer", "--network-namespace", "mycelium:cli-test"]
+        ):
+            self.assertEqual(parse_args().network_namespace, "mycelium:cli-test")
 
         with patch.dict(os.environ, {}, clear=True), patch("sys.argv", [
             "peer", "--libp2p-enabled", "--libp2p-listen-host", "0.0.0.0",

@@ -46,6 +46,7 @@ from .store import DEFAULT_OBJECT_CACHE_BYTES, PeerStore
 from .transport_binding import (
     BindingCache,
     BindingError,
+    NAMESPACE_RE,
     create_signed_record,
     verify_record,
 )
@@ -418,12 +419,16 @@ class PeerNode:
         bootstrap_minimum_manifest_sequence: int | None = None,
         bootstrap_minimum_seed_sequence: int | None = None,
         libp2p_relay_multiaddr: str | None = None,
+        network_namespace: str = "mycelium:mainnet",
     ):
         if max_peers < 1 or max_peers > HARD_MAX_PEERS:
             raise ValueError(f"maximum peer connections must be between 1 and {HARD_MAX_PEERS}")
         if mode not in PEER_MODES:
             raise ValueError(f"mode must be one of: {', '.join(PEER_MODES)}")
+        if not isinstance(network_namespace, str) or not NAMESPACE_RE.fullmatch(network_namespace):
+            raise ValueError("network namespace must match the signed transport-binding namespace format")
         self.identity = identity
+        self.network_namespace = network_namespace
         self.store = store
         self.max_peers = max_peers
         self.display_name = self._load_display_name(display_name)
@@ -522,7 +527,7 @@ class PeerNode:
                 record = json.loads(stored)
                 verified = verify_record(
                     record,
-                    namespace="mycelium:mainnet",
+                    namespace=self.network_namespace,
                     fingerprint=self.identity.node_id,
                     address_policy="any",
                 )
@@ -562,7 +567,7 @@ class PeerNode:
         revision = max(revisions, default=-1) + 1
         record = create_signed_record(
             self.identity,
-            namespace="mycelium:mainnet",
+            namespace=self.network_namespace,
             peer_id=self.libp2p_peer_id,
             addresses=addresses,
             revision=revision,
@@ -579,7 +584,7 @@ class PeerNode:
             try:
                 verify_record(
                     self.libp2p_local_binding,
-                    namespace="mycelium:mainnet",
+                    namespace=self.network_namespace,
                     fingerprint=self.identity.node_id,
                     address_policy="any",
                 )
@@ -613,7 +618,7 @@ class PeerNode:
             )
         verified = verify_record(
             record,
-            namespace="mycelium:mainnet",
+            namespace=self.network_namespace,
             fingerprint=fingerprint,
             address_policy="any",
         )
@@ -637,7 +642,7 @@ class PeerNode:
                 "Transport Peer ID is already bound to another Mycelium identity",
             )
         historical_fingerprints = self.store.get_transport_binding_fingerprints_for_peer(
-            "mycelium:mainnet", transport_peer_id
+            self.network_namespace, transport_peer_id
         )
         if historical_fingerprints and fingerprint not in historical_fingerprints:
             raise BindingError(
@@ -645,10 +650,10 @@ class PeerNode:
                 "Transport Peer ID has a different persistent identity binding",
             )
 
-        cache_key = ("mycelium:mainnet", fingerprint)
+        cache_key = (self.network_namespace, fingerprint)
         cache = self.transport_binding_caches.get(cache_key)
         if cache is None:
-            cache = BindingCache("mycelium:mainnet", fingerprint, self.store)
+            cache = BindingCache(self.network_namespace, fingerprint, self.store)
             self.transport_binding_caches[cache_key] = cache
         revision = binding["revision"]
         highest = cache._revisions.get(transport_peer_id, -1)
@@ -741,9 +746,9 @@ class PeerNode:
         )
 
     def _load_bootstrap_cache(self) -> list[dict[str, Any]]:
-        records = load_namespace_cache(self.store, "mycelium:mainnet")
+        records = load_namespace_cache(self.store, self.network_namespace)
         for key in list(self.transport_binding_caches):
-            if key[0] == "mycelium:mainnet":
+            if key[0] == self.network_namespace:
                 self.transport_binding_caches.pop(key, None)
         fingerprints = {
             record["binding"]["mycelium_fingerprint"]
@@ -751,8 +756,8 @@ class PeerNode:
             if isinstance(record, dict) and isinstance(record.get("binding"), dict)
         }
         for fingerprint in fingerprints:
-            self.transport_binding_caches[("mycelium:mainnet", fingerprint)] = BindingCache(
-                "mycelium:mainnet", fingerprint, self.store
+            self.transport_binding_caches[(self.network_namespace, fingerprint)] = BindingCache(
+                self.network_namespace, fingerprint, self.store
             )
         self.bootstrap_peer_ids = {
             record["binding"]["mycelium_fingerprint"]
@@ -775,7 +780,7 @@ class PeerNode:
         if not self.libp2p_transport:
             return
         result = await fetch_bootstrap_sources(
-            namespace="mycelium:mainnet",
+            namespace=self.network_namespace,
             store=self.store,
             endpoints=self.bootstrap_endpoints,
             seed_mirrors=self.bootstrap_seed_mirrors,
@@ -786,9 +791,13 @@ class PeerNode:
         self._load_bootstrap_cache()
         if result["source_failures"] or result["seed_failures"]:
             logging.warning(
-                "Bootstrap refresh completed with source failures=%d seed failures=%d",
+                "Bootstrap refresh completed with source failures=%d seed failures=%d; details=%s",
                 len(result["source_failures"]),
                 len(result["seed_failures"]),
+                [
+                    (failure.get("code"), failure.get("message"))
+                    for failure in (*result["source_failures"], *result["seed_failures"])
+                ],
             )
         logging.info(
             "Bootstrap records: fetched=%d seed=%d cached=%d dial candidates=%d",
@@ -828,7 +837,7 @@ class PeerNode:
         if not public_addresses:
             logging.info("No public WebRTC Direct address to publish; libp2p remains local-only")
             return
-        namespace = "mycelium:mainnet"
+        namespace = self.network_namespace
         current_records = await self.get_transport_bindings(
             namespace, fingerprint=self.identity.node_id
         )
@@ -914,15 +923,15 @@ class PeerNode:
             self.signalling is not None
             and now - self.libp2p_binding_lookup_at.get(peer_id, 0) >= 60
         ):
-            await self.get_transport_bindings("mycelium:mainnet", fingerprint=peer_id)
+            await self.get_transport_bindings(self.network_namespace, fingerprint=peer_id)
             self.libp2p_binding_lookup_at[peer_id] = now
             for transport_id, (bound_peer, _) in list(self.libp2p_transport_peers.items()):
                 if bound_peer == peer_id:
                     self.libp2p_transport_peers.pop(transport_id, None)
-        cache = self.transport_binding_caches.get(("mycelium:mainnet", peer_id))
+        cache = self.transport_binding_caches.get((self.network_namespace, peer_id))
         if cache is None:
-            cache = BindingCache("mycelium:mainnet", peer_id, self.store)
-            self.transport_binding_caches[("mycelium:mainnet", peer_id)] = cache
+            cache = BindingCache(self.network_namespace, peer_id, self.store)
+            self.transport_binding_caches[(self.network_namespace, peer_id)] = cache
         direct_addresses: list[tuple[str, str]] = []
         relay_addresses: list[tuple[str, str]] = []
         for record in cache.records:
@@ -982,7 +991,7 @@ class PeerNode:
         if self.libp2p_transport is None:
             return False
         if not addresses:
-            cache = self.transport_binding_caches.get(("mycelium:mainnet", peer_id))
+            cache = self.transport_binding_caches.get((self.network_namespace, peer_id))
             if cache is None or not cache.records:
                 self.libp2p_direct_wait_until.pop(peer_id, None)
                 self.libp2p_relay_retry.pop(peer_id, None)
@@ -3236,6 +3245,11 @@ def parse_args() -> argparse.Namespace:
         help="explicit TLS WebSocket relay endpoint allowlisted for private WebRTC dials",
     )
     parser.add_argument(
+        "--network-namespace",
+        default=os.environ.get("MYCELIUM_NETWORK_NAMESPACE", "mycelium:mainnet"),
+        help="Mycelium network namespace for signed transport bindings and bootstrap (default: mycelium:mainnet)",
+    )
+    parser.add_argument(
         "--bootstrap-endpoints",
         default=os.environ.get("MYCELIUM_BOOTSTRAP_ENDPOINTS", ""),
         help="semicolon-separated HTTPS signed-binding source URLs (optional; libp2p only)",
@@ -3382,6 +3396,7 @@ async def async_main(args: argparse.Namespace) -> None:
         args.bootstrap_minimum_manifest_sequence,
         args.bootstrap_minimum_seed_sequence,
         args.libp2p_relay_multiaddr,
+        args.network_namespace,
     )
     usage = store.usage()
     counts = store.counts()

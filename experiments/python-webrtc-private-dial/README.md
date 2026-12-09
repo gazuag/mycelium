@@ -117,8 +117,17 @@ The Mycelium Python peer suite passed **112 tests, 1 skipped, and 35 subtests**.
 Use Node 22 in PATH so Vite and the runner use the same runtime:
 
 ```bash
-PATH="$HOME/.nvm/versions/node/v22.23.5/bin:$PATH"   MYCELIUM_TEST_ISOLATED_RELAY=1   MYCELIUM_TEST_NAMESPACE=mycelium:mainnet   node experiments/python-webrtc-private-dial/run-production.mjs
+PATH="$HOME/.nvm/versions/node/v22.23.5/bin:$PATH" \
+  TRANSPORT_BINDING_PUBLISHES_PER_MINUTE=100 \
+  MYCELIUM_TEST_ISOLATED_RELAY=1 \
+  MYCELIUM_TEST_NAMESPACE=mycelium:staging-test \
+  node experiments/python-webrtc-private-dial/run-production.mjs
 ```
+
+To exercise the ordinary cross-network direct path without deliberately stopping
+and restarting the isolated relay, add `MYCELIUM_TEST_SKIP_RELAY_RESTART=1`.
+The relay-outage/recovery scenario remains a separate test and is not counted as
+passed when skipped.
 
 This mode starts and stops its own loopback-only relay, opens a temporary SSH reverse tunnel to the staging VPS, and cleans up the relay, tunnel, Python peer, and temporary files on exit. It does not use or modify the public relay service.
 

@@ -105,8 +105,12 @@ MYCELIUM_BOOTSTRAP_MINIMUM_SEED_SEQUENCE=1
 ```
 
 All settings are optional, and they are used only when
-`MYCELIUM_LIBP2P_ENABLED=true`. The endpoint response is a bounded JSON object
-containing `type: "MYCELIUM_TRANSPORT_BINDING_LIST"`, schema version 1, the
+`MYCELIUM_LIBP2P_ENABLED=true`. The Python peer's namespace defaults to
+`mycelium:mainnet`; set `MYCELIUM_NETWORK_NAMESPACE` or pass
+`--network-namespace` to isolate a staging peer. The selected namespace scopes
+local binding publication and verification, persistent binding caches, HTTPS
+source retrieval, and release-signed seed verification. The endpoint response
+is a bounded JSON object containing `type: "MYCELIUM_TRANSPORT_BINDING_LIST"`, schema version 1, the
 exact network namespace, and signed binding records. Seed mirrors are ignored
 unless a valid root-signed release-key manifest is supplied. The manifest file
 contains public keys and signatures only; **never copy a root or release

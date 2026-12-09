@@ -8,7 +8,7 @@ import time
 import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 
 from .peer import PeerNode
 from .protocol import Identity
@@ -86,6 +86,54 @@ class TransportBindingPeerTests(unittest.IsolatedAsyncioTestCase):
         await self.node.close()
         self.store.close()
         self.temp.cleanup()
+
+    async def test_peer_node_uses_configured_namespace_for_local_and_remote_bindings(self):
+        namespace = NAMESPACE
+        await self.node.close()
+        node = PeerNode(self.identity, self.store, network_namespace=namespace)
+        self.node = node
+        local_peer_id = "12D3KooWEeCc1VjvjYaXAn68RJmSgGccyhqG5bNsRYSVq5o9pxAu"
+        node.libp2p_peer_id = local_peer_id
+        node.libp2p_addresses = [
+            f"/ip4/192.168.1.20/udp/41000/webrtc-direct/certhash/"
+            f"uEiDGrRzwKcqCCi3SWug0XrsOlguVRtt73feASunzPuTR5A/p2p/{local_peer_id}"
+        ]
+
+        local_record = node._ensure_local_transport_binding()
+        self.assertEqual(local_record["binding"]["network_namespace"], namespace)
+        self.assertEqual(node._get_local_transport_binding(), local_record)
+
+        remote = Identity.create()
+        remote_peer_id = "12D3KooWJ5f5Gm7uV6Wv3yq4K2u9z8x7c6b5a4s3d2f1g0h9j8k7"
+        remote_record = signed_record(remote, remote_peer_id)
+        self.assertEqual(
+            node._verify_libp2p_remote_binding(remote_peer_id, remote_record, remote.node_id),
+            remote.node_id,
+        )
+        self.assertEqual(node._load_bootstrap_cache()[0]["binding"]["network_namespace"], namespace)
+        self.assertIn(remote.node_id, node.bootstrap_peer_ids)
+        with self.assertRaisesRegex(ValueError, "network namespace"):
+            PeerNode(self.identity, self.store, network_namespace="invalid namespace")
+
+    async def test_bootstrap_refresh_uses_configured_namespace(self):
+        namespace = "mycelium:testnet"
+        await self.node.close()
+        node = PeerNode(self.identity, self.store, network_namespace=namespace)
+        self.node = node
+        node.libp2p_transport = type("FakeTransport", (), {"stop": AsyncMock()})()
+        result = {
+            "source_failures": [],
+            "seed_failures": [],
+            "fetched": [],
+            "seed": [],
+            "cached": [],
+        }
+        with patch(
+            "bot.peer.fetch_bootstrap_sources",
+            new=AsyncMock(return_value=result),
+        ) as fetch:
+            await node._refresh_bootstrap_records()
+        self.assertEqual(fetch.await_args.kwargs["namespace"], namespace)
 
     async def test_create_signed_record_matches_the_shared_transport_binding_contract(
         self,

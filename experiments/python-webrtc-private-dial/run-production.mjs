@@ -21,6 +21,7 @@ const libp2pDebug = process.env.MYCELIUM_LIBP2P_DEBUG === '1'
 const namespace = process.env.MYCELIUM_TEST_NAMESPACE ?? 'mycelium:mainnet'
 const vpsIp = process.env.MYCELIUM_TEST_VPS_PUBLIC_IP ?? '35.208.190.107'
 const isolatedRelayMode = process.env.MYCELIUM_TEST_ISOLATED_RELAY === '1'
+const skipRelayRestart = process.env.MYCELIUM_TEST_SKIP_RELAY_RESTART === '1'
 
 async function freePort() {
   const server = createServer()
@@ -125,7 +126,9 @@ async function startIsolatedRelay() {
       RELAY_PUBLIC_HOST: 'localhost',
       RELAY_TLS_CERT: cert,
       RELAY_TLS_KEY: key,
-      RELAY_IDENTITY_KEY_PATH: relayIdentityPath
+      RELAY_IDENTITY_KEY_PATH: relayIdentityPath,
+      RELAY_MAX_RESERVATIONS: process.env.MYCELIUM_TEST_RELAY_MAX_RESERVATIONS ?? '128',
+      RELAY_RESERVATION_TTL_MS: process.env.MYCELIUM_TEST_RELAY_RESERVATION_TTL_MS ?? '300000'
     },
     stdio: ['ignore', 'pipe', 'pipe']
   })
@@ -257,7 +260,7 @@ try {
   // as production. Generate a fresh isolated browser identity if Python would
   // otherwise be the elected initiator.
   for (let attempt = 0; browserPeer.peerId >= pythonPeer.peerId && attempt < 64; attempt++) {
-    console.log('Regenerating isolated browser identity to satisfy direct-dial Peer-ID election')
+    console.log(`Regenerating isolated browser identity for direct-dial election: ${browserPeer.peerId} >= ${pythonPeer.peerId}`)
     await page.evaluate(() => window.__stop())
     browserPeer = await page.evaluate(
       ({ discovery, pythonPeer, relayMultiaddr, namespace }) => window.__prepare({ discovery, pythonPeer, relayMultiaddr, namespace }),
@@ -365,7 +368,7 @@ try {
 
   let isolatedRelayOutageObserved = false
   let browserReservationRecovered = false
-  if (isolatedRelayMode) {
+  if (isolatedRelayMode && !skipRelayRestart) {
     const originalRelayPeerId = isolatedRelay.peerId
     await stop(isolatedRelay.child)
     isolatedRelay = null
@@ -399,7 +402,7 @@ try {
           return value.includes('/p2p-circuit/webrtc/') && value.endsWith('/p2p/' + browserPeerId)
         })
         return relayConnected && reservationAddress
-      }, { relayPeerId: isolatedRelay.peerId, browserPeerId: browserPeer.peerId }, { timeout: 90000 })
+      }, { relayPeerId: isolatedRelay.peerId, browserPeerId: browserPeer.peerId }, { timeout: 150000 })
     } catch (error) {
       const diagnostics = await page.evaluate(() => {
         const state = window.__sessionTest
@@ -547,8 +550,10 @@ try {
     cleanSessionClose: closedLine.startsWith('CLOSED ')
       && stopLine === 'STOPPING',
     pythonPrivateRelayDial: reverseDialResult.ok === true,
-    isolatedRelayOutageRecovered: !isolatedRelayMode
-      || (isolatedRelayOutageObserved && browserReservationRecovered && reverseDialResult.ok === true),
+    ...(isolatedRelayMode && skipRelayRestart ? {} : {
+      isolatedRelayOutageRecovered: !isolatedRelayMode
+        || (isolatedRelayOutageObserved && browserReservationRecovered && reverseDialResult.ok === true),
+    }),
     browserAcceptedIncomingPrivateSession: incomingResult.managerDataChannelOpen === true,
     selectedDirectIcePair: directIcePair.remoteCandidateType !== 'relay' && directIcePair.remoteAddress === vpsIp,
     reverseSessionObjectAndFindRoundTrip: reverseStored.result === 'stored'

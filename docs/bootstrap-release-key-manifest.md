@@ -25,7 +25,7 @@ The manifest is exact-schema JSON:
 {
   "domain": "mycelium.bootstrap-release-key-manifest",
   "schema_version": 1,
-  "network_namespace": "mycelium-mainnet",
+  "network_namespace": "mycelium:mainnet",
   "sequence": 1,
   "issued_at": "2026-11-30T00:00:00Z",
   "expires_at": "2026-12-30T00:00:00Z",
@@ -90,7 +90,7 @@ Then run:
 
 ```sh
 node scripts/create-bootstrap-release-manifest.mjs \
-  --namespace mycelium-mainnet \
+  --namespace mycelium:mainnet \
   --sequence 1 \
   --release-public-key /path/to/release-public-key.spki.base64 \
   --root-private-key /path/to/root-private-key.pem \
@@ -117,11 +117,11 @@ perform the authoritative binding verification.
 Run on the controlled release-signing machine:
 
 ```sh
-node scripts/sign-bootstrap-seed-list.mjs \\
-  --namespace mycelium-mainnet \\
-  --sequence 1 \\
-  --records-json records.json \\
-  --release-private-key /path/to/release-private-key.pem \\
+node scripts/sign-bootstrap-seed-list.mjs \
+  --namespace mycelium:mainnet \
+  --sequence 1 \
+  --records-json records.json \
+  --release-private-key /path/to/release-private-key.pem \
   --output bootstrap-seed-list.json
 ```
 
