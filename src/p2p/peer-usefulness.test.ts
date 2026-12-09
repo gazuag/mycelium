@@ -42,8 +42,10 @@ function supply(
   return {
     id: `${encodeURIComponent(supplierPeerId)}|${encodeURIComponent(objectId)}`,
     supplier_peer_id: supplierPeerId,
-    supplier_identity_kind: 'session',
+    supplier_identity_kind: 'verified',
+    supplier_public_key: `verified-key-${supplierPeerId}`,
     object_id: objectId,
+    object_type: 'mycelium.post',
     object_author: objectAuthor,
     object_author_verified: true,
     validated: true,
@@ -101,6 +103,26 @@ describe('local peer usefulness estimation', () => {
       novel_object_weight: 0,
       forwarded_response_weight: 0
     })]);
+  });
+
+  it('counts only content objects supplied by peers with verified full identities', () => {
+    const [result] = estimate(['peer-a'], {
+      objectSupply: [
+        { ...supply('peer-a', 'post'), object_type: 'mycelium.post' },
+        { ...supply('peer-a', 'recommendation'), object_type: 'mycelium.recommendation' },
+        { ...supply('peer-a', 'identity'), object_type: 'mycelium.identity' },
+        { ...supply('peer-a', 'dm'), object_type: 'mycelium.dm' },
+        {
+          ...supply('peer-a', 'session-only-post'),
+          supplier_identity_kind: 'session',
+          supplier_public_key: undefined
+        }
+      ]
+    });
+
+    expect(result.distinct_validated_objects).toBe(2);
+    expect(result.distinct_verified_authors).toBe(2);
+    expect(result.novel_object_weight).toBe(2);
   });
 
   it('keeps direct connection evidence separate from FIND forwarding paths', () => {

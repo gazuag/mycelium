@@ -11,6 +11,9 @@ export const OBJECT_EVIDENCE_HALF_LIFE_MS = 30 * 24 * 60 * 60 * 1000;
 export const FIND_EVIDENCE_HALF_LIFE_MS = 14 * 24 * 60 * 60 * 1000;
 export const CONNECTION_EVIDENCE_HALF_LIFE_MS = 60 * 24 * 60 * 60 * 1000;
 
+// Only signed content supply contributes to reach; system/profile and private objects do not.
+const TOPOLOGY_CONTENT_OBJECT_TYPES = new Set(['mycelium.post', 'mycelium.recommendation']);
+
 const MAX_AUTHOR_REACH_WEIGHT = 1;
 const MAX_OBJECT_REACH_WEIGHT = 5;
 const MAX_FIND_REACH_WEIGHT = 2;
@@ -173,6 +176,9 @@ function getActiveObjectSupplies(records: readonly ObjectSupplyObservation[], no
   for (const record of records) {
     if (record?.validated !== true
       || record.object_author_verified !== true
+      || record.supplier_identity_kind !== 'verified'
+      || !hasText(record.supplier_public_key)
+      || !TOPOLOGY_CONTENT_OBJECT_TYPES.has(record.object_type)
       || !hasText(record.supplier_peer_id)
       || !hasText(record.object_id)
       || !hasText(record.object_author)

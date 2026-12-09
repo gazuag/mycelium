@@ -545,7 +545,10 @@ test('four independent browser peers record and export local topology observatio
       message: 'Validated FIND result was not recorded as an object supply'
     }).toContainEqual(expect.objectContaining({
       supplier_peer_id: cache.identityId,
+      supplier_identity_kind: 'verified',
+      supplier_public_key: expect.any(String),
       object_id: authorObjectId,
+      object_type: 'mycelium.post',
       object_author: authorObject?.author,
       validated: true
     }));
@@ -565,7 +568,10 @@ test('four independent browser peers record and export local topology observatio
       message: 'P2P Discover FIND response was not recorded as an object supply'
     }).toContainEqual(expect.objectContaining({
       supplier_peer_id: cache.identityId,
+      supplier_identity_kind: 'verified',
+      supplier_public_key: expect.any(String),
       object_id: discoverObjectId,
+      object_type: 'mycelium.post',
       object_author: authorObject?.author,
       validated: true
     }));
@@ -627,6 +633,9 @@ test('four independent browser peers record and export local topology observatio
       .filter((record) => record.supplier_peer_id === cache.identityId && record.object_id === authorObjectId);
     expect(originSupplyRecords).toHaveLength(1);
     expect(originSupplyRecords[0].object_author).toBe(authorObject?.author);
+    expect(originSupplyRecords[0].object_type).toBe('mycelium.post');
+    expect(originSupplyRecords[0].supplier_identity_kind).toBe('verified');
+    expect(originSupplyRecords[0].supplier_public_key).toBe(supplyBeforeDuplicates?.supplier_public_key);
     expect(originSupplyRecords[0].first_observed_at).toBe(supplyBeforeDuplicates?.first_observed_at);
     expect(originSupplyRecords[0].last_observed_at).toBe(supplyBeforeDuplicates?.last_observed_at);
 

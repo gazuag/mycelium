@@ -1,3 +1,4 @@
+import { deriveFingerprint, importPublicKey } from '../crypto/identity';
 import {
   FIND_FORWARDING_OBSERVATION_STORE,
   OBJECT_SUPPLY_OBSERVATION_STORE,
@@ -66,8 +67,10 @@ export interface FindForwardingObservation {
 export interface ObjectSupplyObservation {
   id: string;
   supplier_peer_id: string;
-  supplier_identity_kind: 'session';
+  supplier_identity_kind: 'session' | 'verified';
+  supplier_public_key?: string;
   object_id: string;
+  object_type: string;
   object_author: string;
   object_author_verified: true;
   validated: true;
@@ -75,6 +78,11 @@ export interface ObjectSupplyObservation {
   last_observed_at: string;
   updated_at: string;
   expires_at: string;
+}
+
+export interface ObjectSupplyMetadata {
+  objectType?: string;
+  supplierIdentity?: PeerIdentityEvidence;
 }
 
 export interface LocalObservationExport {
@@ -336,25 +344,68 @@ export async function recordValidatedObjectSupply(
   supplierPeerId: string,
   objectId: string,
   objectAuthor: string,
-  now = Date.now()
+  now = Date.now(),
+  metadata: ObjectSupplyMetadata = {}
 ): Promise<void> {
   validatePeerId(supplierPeerId);
   validateId(objectId, 'object id', 256);
   validateId(objectAuthor, 'object author', 512);
+  const objectType = validateId(metadata.objectType ?? 'unknown', 'object type', 128);
+  const supplierIdentity = metadata.supplierIdentity ?? { kind: 'session', peerId: supplierPeerId };
+  validatePeerIdentity(supplierPeerId, supplierIdentity);
+  const supplierPublicKey = supplierIdentity.kind === 'verified'
+    ? supplierIdentity.publicKey.trim()
+    : undefined;
+  if (supplierPublicKey) {
+    await importPublicKey(supplierPublicKey);
+    if ((await deriveFingerprint(supplierPublicKey)) !== supplierPeerId.toLowerCase()) {
+      throw new Error('Verified supplier public key does not match the supplier peer fingerprint');
+    }
+  }
+
   const id = `${encodeURIComponent(supplierPeerId)}|${encodeURIComponent(objectId)}`;
   const timestamp = new Date(now).toISOString();
   await updateRecord<ObjectSupplyObservation>(
     OBJECT_SUPPLY_OBSERVATION_STORE,
     id,
     (previous) => {
-      if (previous && now - Date.parse(previous.last_observed_at) < OBJECT_SUPPLY_DEDUPE_MS) {
-        return previous;
+      if (previous?.supplier_public_key && supplierPublicKey
+        && previous.supplier_public_key !== supplierPublicKey) {
+        throw new Error('Supplier public key changed for an existing peer/object observation');
       }
+      if (previous?.object_type && previous.object_type !== 'unknown'
+        && objectType !== 'unknown' && previous.object_type !== objectType) {
+        throw new Error('Object type changed for an existing supplier/object observation');
+      }
+      if (previous?.object_author && previous.object_author !== objectAuthor) {
+        throw new Error('Object author changed for an existing supplier/object observation');
+      }
+
+      const deduplicated = previous
+        && now - Date.parse(previous.last_observed_at) < OBJECT_SUPPLY_DEDUPE_MS;
+      const identityUpgrade = Boolean(supplierPublicKey && previous?.supplier_public_key !== supplierPublicKey);
+      const typeUpgrade = Boolean(previous && (!previous.object_type || previous.object_type === 'unknown') && objectType !== 'unknown');
+      if (deduplicated) {
+        if (!identityUpgrade && !typeUpgrade) return previous;
+        return {
+          ...previous,
+          ...(identityUpgrade ? {
+            supplier_identity_kind: 'verified' as const,
+            supplier_public_key: supplierPublicKey
+          } : {}),
+          ...(typeUpgrade ? { object_type: objectType } : {})
+        };
+      }
+
+      const storedSupplierPublicKey = supplierPublicKey ?? previous?.supplier_public_key;
+      const storedObjectType = objectType === 'unknown' ? previous?.object_type ?? 'unknown' : objectType;
       return {
         id,
         supplier_peer_id: supplierPeerId,
-        supplier_identity_kind: 'session',
+        supplier_identity_kind: storedSupplierPublicKey ? 'verified' : 'session',
+        ...(storedSupplierPublicKey ? { supplier_public_key: storedSupplierPublicKey } : {}),
         object_id: objectId,
+        object_type: storedObjectType,
         object_author: objectAuthor,
         object_author_verified: true,
         validated: true,
@@ -381,18 +432,24 @@ async function updateRecord<T extends { id: string; updated_at: string; expires_
     const transaction = db.transaction(storeName, 'readwrite');
     const store = transaction.objectStore(storeName);
     const request = store.get(id);
+    let updateError: unknown;
     request.onsuccess = () => {
-      const previous = request.result as T | undefined;
-      const isExpired = previous && Date.parse(previous.expires_at) <= now;
-      if (isExpired) store.delete(id);
-      const next = update(isExpired ? undefined : previous);
-      if (next) store.put(next);
-      pruneStore(store, now, maxRecords);
+      try {
+        const previous = request.result as T | undefined;
+        const isExpired = previous && Date.parse(previous.expires_at) <= now;
+        if (isExpired) store.delete(id);
+        const next = update(isExpired ? undefined : previous);
+        if (next) store.put(next);
+        pruneStore(store, now, maxRecords);
+      } catch (error) {
+        updateError = error;
+        transaction.abort();
+      }
     };
     request.onerror = () => reject(request.error);
     transaction.oncomplete = () => resolve();
-    transaction.onerror = () => reject(transaction.error);
-    transaction.onabort = () => reject(transaction.error ?? new Error('Observation transaction aborted'));
+    transaction.onerror = () => reject(updateError ?? transaction.error);
+    transaction.onabort = () => reject(updateError ?? transaction.error ?? new Error('Observation transaction aborted'));
   });
 }
 

@@ -23,10 +23,19 @@ import {
   type PeerIdentityEvidence
 } from './local-observations';
 import { openDatabase } from '../storage/idb';
+import { deriveFingerprint, exportPublicKey, generateIdentityKeyPair } from '../crypto/identity';
 
 const SESSION_PEER = 'aa:bb:cc:dd:ee:ff:00:11';
 const VERIFIED_PEER = '11:22:33:44:55:66:77:88';
 const sessionIdentity: PeerIdentityEvidence = { kind: 'session', peerId: SESSION_PEER };
+
+async function createVerifiedSupplier() {
+  const keyPair = await generateIdentityKeyPair();
+  const publicKey = await exportPublicKey(keyPair.publicKey);
+  const peerId = await deriveFingerprint(publicKey);
+  const identity: PeerIdentityEvidence = { kind: 'verified', peerId, publicKey };
+  return { peerId, publicKey, identity };
+}
 
 beforeEach(async () => {
   const db = await openDatabase();
@@ -210,17 +219,88 @@ describe('local topology observations', () => {
     expect(observation.expires_at).toBe(new Date(respondedTime + FIND_OBSERVATION_RETENTION_MS).toISOString());
   });
 
-  it('stores supplier and object author as distinct transfer fields', async () => {
-    await recordValidatedObjectSupply('supplier-peer', 'object-1', 'author-key', Date.now());
+  it('stores object type, supplier session identity, and object author as distinct fields', async () => {
+    await recordValidatedObjectSupply('supplier-peer', 'object-1', 'author-key', Date.now(), {
+      objectType: 'mycelium.post'
+    });
 
     await expect(loadObjectSupplyObservations()).resolves.toEqual([expect.objectContaining({
       supplier_peer_id: 'supplier-peer',
       supplier_identity_kind: 'session',
       object_id: 'object-1',
+      object_type: 'mycelium.post',
       object_author: 'author-key',
       object_author_verified: true,
       validated: true
     })]);
+  });
+
+  it('stores a verified supplier public key only when it matches the supplier fingerprint', async () => {
+    const supplier = await createVerifiedSupplier();
+    await recordValidatedObjectSupply(supplier.peerId, 'verified-object', 'author-key', Date.now(), {
+      objectType: 'mycelium.identity',
+      supplierIdentity: supplier.identity
+    });
+
+    await expect(loadObjectSupplyObservations()).resolves.toEqual([expect.objectContaining({
+      supplier_peer_id: supplier.peerId,
+      supplier_identity_kind: 'verified',
+      supplier_public_key: supplier.publicKey,
+      object_id: 'verified-object',
+      object_type: 'mycelium.identity'
+    })]);
+  });
+
+  it('upgrades missing object type and supplier identity without refreshing deduplicated evidence', async () => {
+    const supplier = await createVerifiedSupplier();
+    const now = Date.now();
+    await recordValidatedObjectSupply(supplier.peerId, 'upgrade-object', 'author-key', now);
+    await recordValidatedObjectSupply(supplier.peerId, 'upgrade-object', 'author-key', now + 1000, {
+      objectType: 'mycelium.post',
+      supplierIdentity: supplier.identity
+    });
+
+    const [observation] = await loadObjectSupplyObservations(now + 1001);
+    expect(observation.object_type).toBe('mycelium.post');
+    expect(observation.supplier_identity_kind).toBe('verified');
+    expect(observation.supplier_public_key).toBe(supplier.publicKey);
+    expect(observation.first_observed_at).toBe(new Date(now).toISOString());
+    expect(observation.last_observed_at).toBe(new Date(now).toISOString());
+  });
+
+  it('does not downgrade verified supplier identity or known object type on later repeats', async () => {
+    const supplier = await createVerifiedSupplier();
+    const now = Date.now();
+    await recordValidatedObjectSupply(supplier.peerId, 'preserved-object', 'author-key', now, {
+      objectType: 'mycelium.post',
+      supplierIdentity: supplier.identity
+    });
+    await recordValidatedObjectSupply(supplier.peerId, 'preserved-object', 'author-key', now + OBJECT_SUPPLY_DEDUPE_MS + 1);
+
+    const [observation] = await loadObjectSupplyObservations(now + OBJECT_SUPPLY_DEDUPE_MS + 2);
+    expect(observation.supplier_identity_kind).toBe('verified');
+    expect(observation.supplier_public_key).toBe(supplier.publicKey);
+    expect(observation.object_type).toBe('mycelium.post');
+  });
+
+  it('rejects object type changes for an existing supplier/object pair', async () => {
+    const now = Date.now();
+    await recordValidatedObjectSupply('supplier-peer', 'immutable-object', 'author-key', now, {
+      objectType: 'mycelium.post'
+    });
+    await expect(recordValidatedObjectSupply('supplier-peer', 'immutable-object', 'author-key', now + 1000, {
+      objectType: 'mycelium.identity'
+    })).rejects.toThrow('Object type changed for an existing supplier/object observation');
+    const [observation] = await loadObjectSupplyObservations(now + 1001);
+    expect(observation.object_type).toBe('mycelium.post');
+  });
+
+  it('rejects a verified supplier key that does not derive the observed fingerprint', async () => {
+    const supplier = await createVerifiedSupplier();
+    await expect(recordValidatedObjectSupply(SESSION_PEER, 'mismatched-object', 'author-key', Date.now(), {
+      objectType: 'mycelium.post',
+      supplierIdentity: { ...supplier.identity, peerId: SESSION_PEER }
+    })).rejects.toThrow('does not match the supplier peer fingerprint');
   });
 
   it('deduplicates repeated delivery of the same object but records distinct objects', async () => {

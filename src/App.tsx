@@ -343,9 +343,21 @@ function parseBootstrapEnvironmentList(value?: string): string[] {
 function observeValidatedObjectSupply(
   peerId: string,
   object: DistributedObject,
-  reportError: (message: string) => void
+  reportError: (message: string) => void,
+  resolveSupplierIdentity: (peerId: string) => Promise<PeerIdentityEvidence>
 ) {
-  void recordValidatedObjectSupply(peerId, object.object_id, object.author)
+  void resolveSupplierIdentity(peerId)
+    .catch((error: unknown) => {
+      reportError(`Failed to verify supplier identity for ${peerId}: ${error instanceof Error ? error.message : String(error)}`);
+      return { kind: 'session' as const, peerId };
+    })
+    .then((supplierIdentity) => recordValidatedObjectSupply(
+      peerId,
+      object.object_id,
+      object.author,
+      Date.now(),
+      { objectType: object.object_type, supplierIdentity }
+    ))
     .catch((error: unknown) => reportError(`Failed to record validated object supply from ${peerId}: ${error instanceof Error ? error.message : String(error)}`));
 }
 
@@ -374,6 +386,10 @@ function App() {
   }>>([]);
   const requestPeerIntroductionsRef = useRef<((peerId: string, manager: PeerConnectionManager) => void) | null>(null);
   const authenticatedPeerAuthorsRef = useRef<AuthenticatedPeerAuthorMap<PeerConnectionManager>>(new Map());
+  const verifiedObservationIdentityCacheRef = useRef(new Map<string, {
+    manager: PeerConnectionManager;
+    promise: Promise<Extract<PeerIdentityEvidence, { kind: 'verified' }> | null>;
+  }>());
   const onlinePeerDiscoveryStartedRef = useRef(new WeakSet<PeerConnectionManager>());
   const onlinePeerDiscoveryRef = useRef<(() => Promise<void>) | null>(null);
   const peerRecoveryRef = useRef<PeerRecoveryCoordinator | null>(null);
@@ -905,7 +921,7 @@ function App() {
       loadBackfillState: loadInboxBackfillState,
       saveBackfillState: saveInboxBackfillState,
       events: dmEventsRef.current,
-      onStoredObject: (peerId, object) => observeValidatedObjectSupply(peerId, object, addLog)
+      onStoredObject: (peerId, object) => observeValidatedObjectSupply(peerId, object, addLog, peerObservationIdentity)
     });
     const outboxStore = outboxStoreRef.current;
     if (!outboxStore) return;
@@ -1292,7 +1308,7 @@ function App() {
             store,
             2,
             (request) => handleAcceptedDeleteRequest(request, false),
-            (supplierPeerId, object) => observeValidatedObjectSupply(supplierPeerId, object, addLog)
+            (supplierPeerId, object) => observeValidatedObjectSupply(supplierPeerId, object, addLog, peerObservationIdentity)
           );
           if (object) return object;
         } catch (error) {
@@ -1919,7 +1935,7 @@ function App() {
       await sendDmDeliveryAcknowledgement(peerId, incomingDm, sourceManager);
     }
     if (packet.type === 'OBJECT_STORE' && stored) {
-      observeValidatedObjectSupply(peerId, packet.payload.object, addLog);
+      observeValidatedObjectSupply(peerId, packet.payload.object, addLog, peerObservationIdentity);
     }
     if (packet.type === 'OBJECT_STORE' && packet.payload.object.object_type === IDENTITY_OBJECT_TYPE) {
       await updateContactFromIdentityObject(
@@ -2042,7 +2058,7 @@ function App() {
             store,
             2,
             (request) => handleAcceptedDeleteRequest(request, false),
-            (supplierPeerId, object) => observeValidatedObjectSupply(supplierPeerId, object, addLog)
+            (supplierPeerId, object) => observeValidatedObjectSupply(supplierPeerId, object, addLog, peerObservationIdentity)
           );
           if (!found) continue;
           if (found.object_type === 'mycelium.post' && await validateObject(found)) {
@@ -2567,6 +2583,7 @@ function App() {
   );
 
   const closeAndRemoveAuthenticatedPeerManager = (peerId: string, expected?: PeerConnectionManager) => {
+    verifiedObservationIdentityCacheRef.current.delete(peerId);
     const manager = expected ?? peerManagersRef.current[peerId];
     if (manager) {
       removeAuthenticatedPeerAuthor(authenticatedPeerAuthorsRef.current, peerId, manager);
@@ -2676,14 +2693,58 @@ function App() {
   };
 
   const peerObservationIdentity = async (peerId: string): Promise<PeerIdentityEvidence> => {
-    const contact = contactsRef.current.find((candidate) => candidate.fingerprint === peerId);
-    const identityObject = contact?.identityObject;
-    if (contact
-      && identityObject
-      && identityObject.author === contact.publicKey
-      && await validateIdentityObject(identityObject)
-      && await deriveFingerprint(identityObject.author) === peerId) {
-      return { kind: 'verified', peerId, publicKey: identityObject.author };
+    const manager = peerManagersRef.current[peerId];
+    const resolveVerifiedIdentity = async (): Promise<Extract<PeerIdentityEvidence, { kind: 'verified' }> | null> => {
+      try {
+        const authenticatedAuthor = authenticatedPeerAuthorsRef.current.get(peerId);
+        if (manager
+          && authenticatedAuthor?.manager === manager
+          && externalPeerManagersRef.current.has(manager)
+          && authenticatedPeerManagersRef.current.has(manager)
+          && manager.isDataChannelOpen()) {
+          const expectedRemotePublicKey = manager.getExpectedRemotePublicKey();
+          if (expectedRemotePublicKey
+            && publicKeysMatchByteForByte(authenticatedAuthor.publicKey, expectedRemotePublicKey)
+            && await deriveFingerprint(expectedRemotePublicKey) === peerId) {
+            return { kind: 'verified', peerId, publicKey: expectedRemotePublicKey };
+          }
+        }
+
+        const contact = contactsRef.current.find((candidate) => candidate.fingerprint === peerId);
+        const identityObject = contact?.identityObject;
+        if (contact
+          && identityObject
+          && identityObject.author === contact.publicKey
+          && await validateIdentityObject(identityObject)
+          && await deriveFingerprint(identityObject.author) === peerId) {
+          return { kind: 'verified', peerId, publicKey: identityObject.author };
+        }
+        return null;
+      } catch {
+        return null;
+      }
+    };
+
+    if (manager?.isDataChannelOpen()) {
+      const cached = verifiedObservationIdentityCacheRef.current.get(peerId);
+      if (cached?.manager === manager) {
+        const identity = await cached.promise;
+        if (identity) return identity;
+        if (verifiedObservationIdentityCacheRef.current.get(peerId) === cached) {
+          verifiedObservationIdentityCacheRef.current.delete(peerId);
+        }
+      } else {
+        const entry = { manager, promise: resolveVerifiedIdentity() };
+        verifiedObservationIdentityCacheRef.current.set(peerId, entry);
+        const identity = await entry.promise;
+        if (identity) return identity;
+        if (verifiedObservationIdentityCacheRef.current.get(peerId) === entry) {
+          verifiedObservationIdentityCacheRef.current.delete(peerId);
+        }
+      }
+    } else {
+      const identity = await resolveVerifiedIdentity();
+      if (identity) return identity;
     }
     return { kind: 'session', peerId };
   };
@@ -2979,7 +3040,7 @@ function App() {
         }
         await sendDmDeliveryAcknowledgement(peer, object, manager);
         if (stored) {
-          observeValidatedObjectSupply(peer, object, addLog);
+          observeValidatedObjectSupply(peer, object, addLog, peerObservationIdentity);
         }
         if (object.object_type === IDENTITY_OBJECT_TYPE) {
           await updateContactFromIdentityObject(object as IdentityObject, { peerId: peer, manager });
@@ -3108,7 +3169,7 @@ function App() {
             for (let index = 0; index < objects.length; index += 1) {
               const object = objects[index];
               if (object && storedFlags[index]) {
-                observeValidatedObjectSupply(peer, object, addLog);
+                observeValidatedObjectSupply(peer, object, addLog, peerObservationIdentity);
               }
             }
             for (const object of objects) {
@@ -3501,7 +3562,7 @@ function App() {
         author_connected: true,
         limit: 50
       },
-      onValidatedObject: (peerId, object) => observeValidatedObjectSupply(peerId, object, addLog),
+      onValidatedObject: (peerId, object) => observeValidatedObjectSupply(peerId, object, addLog, peerObservationIdentity),
       timeoutMs: 5000
     });
     const peerIds = await storeDiscoveredIdentityProfiles(store, result.objects, localIdentity.id);
@@ -5466,7 +5527,7 @@ function App() {
               store,
               2,
               (request) => handleAcceptedDeleteRequest(request, false),
-              (supplierPeerId, validatedObject) => observeValidatedObjectSupply(supplierPeerId, validatedObject, addLog)
+              (supplierPeerId, validatedObject) => observeValidatedObjectSupply(supplierPeerId, validatedObject, addLog, peerObservationIdentity)
             );
           } catch (error) {
             retrievalError = error;
@@ -5909,7 +5970,7 @@ function App() {
               transport: findTransport,
               sender: identityRef.current.id,
               criteria: { object_type: 'mycelium.post', created_after: createdAfter, limit: 200, order: 'created_at_desc' },
-              onValidatedObject: (peerId, object) => observeValidatedObjectSupply(peerId, object, addLog),
+              onValidatedObject: (peerId, object) => observeValidatedObjectSupply(peerId, object, addLog, peerObservationIdentity),
               fanout: 4,
               timeoutMs: 7000,
               graceMs: 1000
@@ -5918,7 +5979,7 @@ function App() {
               transport: findTransport,
               sender: identityRef.current.id,
               criteria: { object_type: 'mycelium.recommendation', created_after: createdAfter, limit: 200, order: 'created_at_desc' },
-              onValidatedObject: (peerId, object) => observeValidatedObjectSupply(peerId, object, addLog),
+              onValidatedObject: (peerId, object) => observeValidatedObjectSupply(peerId, object, addLog, peerObservationIdentity),
               fanout: 4,
               timeoutMs: 7000,
               graceMs: 1000
@@ -6295,7 +6356,7 @@ function App() {
           store,
           2,
           undefined,
-          (supplierPeerId, object) => observeValidatedObjectSupply(supplierPeerId, object, addLog),
+          (supplierPeerId, object) => observeValidatedObjectSupply(supplierPeerId, object, addLog, peerObservationIdentity),
           (startedRequestId) => { requestId = startedRequestId; }
         );
         return found
@@ -6856,7 +6917,7 @@ function App() {
         store,
         2,
         (request) => handleAcceptedDeleteRequest(request, false),
-        (supplierPeerId, object) => observeValidatedObjectSupply(supplierPeerId, object, addLog)
+        (supplierPeerId, object) => observeValidatedObjectSupply(supplierPeerId, object, addLog, peerObservationIdentity)
       );
       if (!found) {
         setObjectTestStatus(`FIND TEST: FAIL - peer returned no object for ${objectId}`);
@@ -6889,7 +6950,7 @@ function App() {
         store,
         2,
         (request) => handleAcceptedDeleteRequest(request, false),
-        (supplierPeerId, object) => observeValidatedObjectSupply(supplierPeerId, object, addLog)
+        (supplierPeerId, object) => observeValidatedObjectSupply(supplierPeerId, object, addLog, peerObservationIdentity)
       );
       const localCopy = await store.get(missingObjectId);
       if (found || localCopy) {
@@ -7029,7 +7090,7 @@ function App() {
         store,
         2,
         (request) => handleAcceptedDeleteRequest(request, false),
-        (supplierPeerId, object) => observeValidatedObjectSupply(supplierPeerId, object, addLog)
+        (supplierPeerId, object) => observeValidatedObjectSupply(supplierPeerId, object, addLog, peerObservationIdentity)
       );
       const status = found ? `Single-object FIND returned ${found.object_id}` : `Single-object FIND returned no object for ${objectId}`;
       setPhase7QueryStatus(status);
