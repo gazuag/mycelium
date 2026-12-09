@@ -31,6 +31,10 @@ import {
   PeerConnectionCapacity,
   PeerRecoveryCoordinator
 } from './p2p/peer-recovery';
+import {
+  getBrowserLibp2pStartupRetryDelay,
+  shouldRetryBrowserLibp2pStartup
+} from './p2p/libp2p-startup-retry';
 import { BootstrapCoordinator } from './p2p/bootstrap-coordinator';
 import {
   createPeerIntroductionsRequestPayload,
@@ -3958,6 +3962,8 @@ function App() {
     let stopPromise: Promise<void> | null = null;
     let bindingRefreshInterval: number | null = null;
     let bootstrapRefreshTimer: number | null = null;
+    let startupRetryTimer: number | null = null;
+    let startupRetryAttempt = 0;
     let bootstrapCoordinator: BootstrapCoordinator | null = null;
     let refreshInFlight = false;
     let refreshPending = false;
@@ -4710,8 +4716,29 @@ function App() {
       }).finally(scheduleBootstrapRefresh);
     };
 
+    const clearStartupRetry = () => {
+      if (startupRetryTimer === null) return;
+      window.clearTimeout(startupRetryTimer);
+      startupRetryTimer = null;
+    };
+
+    const scheduleStartupRetry = (error: unknown) => {
+      if (!active || startupRetryTimer !== null || !shouldRetryBrowserLibp2pStartup(error)) return;
+      const delayMs = getBrowserLibp2pStartupRetryDelay(startupRetryAttempt);
+      startupRetryAttempt += 1;
+      addLog(`Browser libp2p startup will retry in ${Math.round(delayMs / 1000)}s (attempt ${startupRetryAttempt})`);
+      startupRetryTimer = window.setTimeout(() => {
+        startupRetryTimer = null;
+        const currentSocket = signallingSocketRef.current;
+        libp2pRuntimeEnsureRef.current?.(
+          currentSocket?.readyState === WebSocket.OPEN ? currentSocket : undefined
+        );
+      }, delayMs);
+    };
+
     const ensureRuntime = (socket?: WebSocket) => {
       if (!active) return;
+      clearStartupRetry();
       if (transport && sessions && refreshContacts) {
         if (socket?.readyState === WebSocket.OPEN) {
           libp2pBindingRefreshReadyRef.current = false;
@@ -4723,21 +4750,28 @@ function App() {
       }
       if (startPromise) return;
       libp2pBindingRefreshReadyRef.current = false;
-      startPromise = start(socket).catch((error: unknown) => {
-        startPromise = null;
-        libp2pBindingRefreshReadyRef.current = true;
-        libp2pPreferredPeerIdsRef.current.clear();
-        const pendingPeerIds = [...pendingLibp2pPeerIdsRef.current];
-        pendingLibp2pPeerIdsRef.current.clear();
-        const currentSocket = signallingSocketRef.current;
-        if (active && currentSocket?.readyState === WebSocket.OPEN) {
-          for (const peerId of pendingPeerIds) requestPeerOffer(peerId, peerManagersRef.current[peerId], currentSocket);
-        }
-        if (active) addLog('Browser libp2p application transport startup failed; WebRTC remains available: ' + (error instanceof Error ? error.message : String(error)));
-        void stop().catch((stopError: unknown) => {
-          addLog('Browser libp2p transport cleanup failed: ' + (stopError instanceof Error ? stopError.message : String(stopError)));
+      startPromise = start(socket)
+        .then(() => {
+          startupRetryAttempt = 0;
+        })
+        .catch(async (error: unknown) => {
+          libp2pBindingRefreshReadyRef.current = true;
+          libp2pPreferredPeerIdsRef.current.clear();
+          const pendingPeerIds = [...pendingLibp2pPeerIdsRef.current];
+          pendingLibp2pPeerIdsRef.current.clear();
+          const currentSocket = signallingSocketRef.current;
+          if (active && currentSocket?.readyState === WebSocket.OPEN) {
+            for (const peerId of pendingPeerIds) requestPeerOffer(peerId, peerManagersRef.current[peerId], currentSocket);
+          }
+          if (active) addLog('Browser libp2p application transport startup failed; WebRTC remains available: ' + (error instanceof Error ? error.message : String(error)));
+          try {
+            await stop();
+          } catch (stopError) {
+            addLog('Browser libp2p transport cleanup failed: ' + (stopError instanceof Error ? stopError.message : String(stopError)));
+          }
+          startPromise = null;
+          scheduleStartupRetry(error);
         });
-      });
     };
 
     libp2pRuntimeEnsureRef.current = ensureRuntime;
@@ -4746,6 +4780,7 @@ function App() {
 
     return () => {
       active = false;
+      clearStartupRetry();
       if (bindingRefreshInterval !== null) window.clearInterval(bindingRefreshInterval);
       if (bootstrapRefreshTimer !== null) window.clearTimeout(bootstrapRefreshTimer);
       bootstrapCoordinator?.stop();
