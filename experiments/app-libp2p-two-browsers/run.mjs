@@ -139,6 +139,36 @@ async function waitForAppOffline(page, label) {
   return state.identityId
 }
 
+async function collectIceCandidatePairs(page) {
+  return page.evaluate(async () => {
+    const peerConnections = window.__MYCELIUM_TEST_PEER_CONNECTIONS__ ?? []
+    return Promise.all(peerConnections.map(async (peerConnection, index) => {
+      try {
+        const report = await peerConnection.getStats()
+        const reports = [...report.values()]
+        const pairs = reports.filter(item => item.type === 'candidate-pair'
+          && item.state === 'succeeded'
+          && (item.selected === true || item.nominated === true))
+        return {
+          index,
+          connectionState: peerConnection.connectionState,
+          iceConnectionState: peerConnection.iceConnectionState,
+          pairs: pairs.map(pair => ({
+            localCandidateType: report.get(pair.localCandidateId)?.candidateType ?? null,
+            remoteCandidateType: report.get(pair.remoteCandidateId)?.candidateType ?? null,
+            selected: pair.selected === true,
+            nominated: pair.nominated === true,
+            bytesSent: pair.bytesSent ?? 0,
+            bytesReceived: pair.bytesReceived ?? 0
+          }))
+        }
+      } catch (error) {
+        return { index, error: error instanceof Error ? error.message : String(error) }
+      }
+    }))
+  })
+}
+
 async function waitForObjectSupplyObservation(page, objectId, supplierPeerId) {
   await page.waitForFunction(async ({ objectId, supplierPeerId }) => {
     const db = await new Promise((resolve, reject) => {
@@ -299,6 +329,17 @@ try {
     const context = await browser.newContext({ ignoreHTTPSErrors: true })
     contexts.push(context)
     const page = await context.newPage()
+    await page.addInitScript(() => {
+      const NativePeerConnection = window.RTCPeerConnection
+      if (!NativePeerConnection) return
+      window.__MYCELIUM_TEST_PEER_CONNECTIONS__ = []
+      window.RTCPeerConnection = class extends NativePeerConnection {
+        constructor(...args) {
+          super(...args)
+          window.__MYCELIUM_TEST_PEER_CONNECTIONS__.push(this)
+        }
+      }
+    })
     page.on('console', message => { if (message.type() === 'error') console.error(`[${label} console]`, message.text()) })
     page.on('pageerror', error => console.error(`[${label} page]`, error.message))
     await page.goto(`http://127.0.0.1:${webPort}/`, { waitUntil: 'domcontentloaded' })
@@ -358,6 +399,17 @@ try {
   if (!libp2pA || !libp2pB) throw new Error('The app did not establish the expected libp2p application sessions')
   if (runtimeStartsA !== 1 || runtimeStartsB !== 1) throw new Error('Adding a contact restarted the libp2p node instead of refreshing bindings in place')
   if (legacyFallbackA || legacyFallbackB) throw new Error('The app unexpectedly fell back to legacy WebRTC during the libp2p smoke test')
+
+  const [iceA, iceB] = await Promise.all(pages.map(({ page }) => collectIceCandidatePairs(page)))
+  const iceStats = { browserA: iceA, browserB: iceB }
+  console.log('LIBP2P_ICE_CANDIDATE_PAIRS', JSON.stringify(iceStats))
+  if (process.argv.includes('--require-direct-ice')) {
+    const selectedPairs = [...iceA, ...iceB].flatMap(connection => connection.pairs ?? [])
+    if (selectedPairs.length === 0) throw new Error('No selected/nominated ICE candidate pair was available for the libp2p session')
+    if (selectedPairs.some(pair => pair.localCandidateType === 'relay' || pair.remoteCandidateType === 'relay')) {
+      throw new Error('A libp2p application ICE candidate pair used a relay candidate')
+    }
+  }
 
   const objectId = await pages[0].page.evaluate(() => window.__MYCELIUM_E2E__.createLocalTestPost('local app libp2p transport smoke test'))
   await pages[0].page.evaluate(({ objectId, peerId }) => window.__MYCELIUM_E2E__.sendObject(objectId, peerId), { objectId, peerId: peerB })
