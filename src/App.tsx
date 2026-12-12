@@ -5359,6 +5359,13 @@ function App() {
     await localPostMetadataStoreRef.current?.put(localPostMetadata(localPostView));
 
     addLog(`Created and stored object post ${postObject.object_id}`);
+    const postTransport = objectTransportRef.current;
+    if (postTransport) {
+      const signer: PacketSigner = (packet) => signString(identity.privateKey, canonicalize(packet));
+      for (const chainObject of postChain.objects) {
+        await replicateObject(identity.id, chainObject, postTransport, signer, new Set(), addLog);
+      }
+    }
     if (!isReply && contentOverride === undefined) {
       setNewPostContent('');
       setNewPostTags('');

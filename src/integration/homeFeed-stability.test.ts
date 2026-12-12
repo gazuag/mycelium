@@ -238,6 +238,31 @@ test('three peers keep followed feeds stable during a 60-second live soak', asyn
       await goTo(peer.page, 'Home');
     }
 
+    // A public post created with discovery disabled must enter peer replication.
+    await goTo(peerB.page, 'Settings');
+    await peerB.page.getByText('Peer-only (testing)', { exact: true }).click();
+    await expect.poll(() => peerB.page.evaluate(() => (
+      window.__MYCELIUM_E2E__?.state().serverUseMode
+    ))).toBe('peer-only');
+    const peerOnlyContent = 'home-feed-peer-only-' + peerB.fingerprint;
+    await submitPost(peerB.page, peerOnlyContent);
+    await expect.poll(() => peerB.page.evaluate((content) => (
+      window.__MYCELIUM_E2E__?.objectIdForPost(content) ?? null
+    ), peerOnlyContent), { timeout: 10_000 }).not.toBeNull();
+    const peerOnlyObjectId = await peerB.page.evaluate((content) => (
+      window.__MYCELIUM_E2E__?.objectIdForPost(content) ?? null
+    ), peerOnlyContent);
+    expect(peerOnlyObjectId).toBeTruthy();
+    if (!peerOnlyObjectId) throw new Error('Peer-only post was not stored locally');
+    await expect.poll(() => peerB.page.evaluate((objectId) => (
+      window.__MYCELIUM_E2E__?.state().logs.some((entry) => entry.includes(`REPLICATION transport accepted object_id=${objectId}`)) ?? false
+    ), peerOnlyObjectId), { timeout: 10_000 }).toBe(true);
+    await expect.poll(() => peerC.page.evaluate(({ objectId, sourcePeerId }) => (
+      window.__MYCELIUM_E2E__?.state().logs.some((entry) => (
+        entry.includes(`Received verified object ${objectId} from ${sourcePeerId}`)
+      )) ?? false
+    ), { objectId: peerOnlyObjectId, sourcePeerId: peerB.fingerprint }), { timeout: 15_000 }).toBe(true);
+
     const windowStart = Date.now();
     const previousPositions = new Map<string, Map<string, InjectionPosition>>();
     const homeUrls = new Map(peers.map((peer) => [peer.label, peer.page.url()]));
