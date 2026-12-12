@@ -4030,6 +4030,10 @@ function App() {
     let startupRetryTimer: number | null = null;
     let startupRetryAttempt = 0;
     let bootstrapCoordinator: BootstrapCoordinator | null = null;
+    let resolveBootstrapCandidatesReady: (() => void) | undefined;
+    const bootstrapCandidatesReady = new Promise<void>((resolve) => {
+      resolveBootstrapCandidatesReady = resolve;
+    });
     let refreshInFlight = false;
     let refreshPending = false;
     type TransportBindingCandidate = {
@@ -4043,6 +4047,8 @@ function App() {
     let hasActiveAddressLease: (record: import('./crypto/transport-binding').SignedTransportBinding) => boolean;
 
     const stop = () => {
+      resolveBootstrapCandidatesReady?.();
+      resolveBootstrapCandidatesReady = undefined;
       if (stopPromise) return stopPromise;
       const stoppingSessions = sessions;
       const stoppingTransport = transport;
@@ -4629,6 +4635,8 @@ function App() {
             bootstrapBindingByTransportPeer.set(transportPeerId, [...bindings, { fingerprint, record }]);
           }
           updateLibp2pPreferredPeerIds();
+          resolveBootstrapCandidatesReady?.();
+          resolveBootstrapCandidatesReady = undefined;
         },
         attempt: (candidate) => connectPeer(candidate.binding.mycelium_fingerprint, true),
         onAttemptError: (fingerprint, error) => {
@@ -4778,10 +4786,13 @@ function App() {
           addLog(`Periodic libp2p binding refresh failed: ${error instanceof Error ? error.message : String(error)}`);
         });
       }, 15 * 60 * 1000);
-      await refreshContacts();
       void bootstrapCoordinator.refresh().catch((error: unknown) => {
+        resolveBootstrapCandidatesReady?.();
+        resolveBootstrapCandidatesReady = undefined;
         addLog(`Bootstrap source refresh failed: ${error instanceof Error ? error.message : String(error)}`);
       }).finally(scheduleBootstrapRefresh);
+      await bootstrapCandidatesReady;
+      await refreshContacts();
     };
 
     const clearStartupRetry = () => {
