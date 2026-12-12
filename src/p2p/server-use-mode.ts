@@ -19,6 +19,18 @@ export function loadServerUseMode(
   }
 }
 
+export function isDiscoveryDisabledByQuery(search: string): boolean {
+  return new URLSearchParams(search).get('discovery')?.toLowerCase() === 'false';
+}
+
+export function resolveInitialServerUseMode(
+  search: string,
+  storage?: Pick<Storage, 'getItem'>
+): ServerUseMode {
+  if (isDiscoveryDisabledByQuery(search)) return 'peer-only';
+  return loadServerUseMode(storage);
+}
+
 export function saveServerUseMode(
   mode: ServerUseMode,
   storage: Pick<Storage, 'setItem'> = localStorage

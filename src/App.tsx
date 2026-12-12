@@ -110,7 +110,8 @@ import { ExternalImageLimitContext } from './components/MarkdownContent';
 import { canonicalize, createPacketId, isPeerFingerprint, type MyceliumPacket, type PacketSigner } from './p2p/protocol';
 import { dispatchAuthenticatedProfileMetadata } from './p2p/profile-auth';
 import {
-  loadServerUseMode,
+  isDiscoveryDisabledByQuery,
+  resolveInitialServerUseMode,
   saveServerUseMode,
   type ServerUseMode
 } from './p2p/server-use-mode';
@@ -413,7 +414,10 @@ function App() {
     recommendations: [],
     discovery: []
   });
-  const [serverUseMode, setServerUseMode] = useState<ServerUseMode>(loadServerUseMode);
+  const discoveryDisabledByUrl = useRef(isDiscoveryDisabledByQuery(window.location.search)).current;
+  const [serverUseMode, setServerUseMode] = useState<ServerUseMode>(() =>
+    resolveInitialServerUseMode(window.location.search)
+  );
   const serverUseModeRef = useRef(serverUseMode);
   serverUseModeRef.current = serverUseMode;
   const [connectionStatus, setConnectionStatus] = useState<ConnectionState>('idle');
@@ -4483,8 +4487,15 @@ function App() {
 
       if (!refreshContacts) throw new Error('Libp2p contact refresh was not initialized');
       libp2pRefreshContactsRef.current = refreshContacts;
-      const bootstrapEndpoints = parseBootstrapEnvironmentList(import.meta.env.VITE_BOOTSTRAP_ENDPOINTS);
-      let bootstrapSeedMirrors = parseBootstrapEnvironmentList(import.meta.env.VITE_BOOTSTRAP_SEED_MIRRORS);
+      const bootstrapEndpoints = discoveryDisabledByUrl
+        ? []
+        : parseBootstrapEnvironmentList(import.meta.env.VITE_BOOTSTRAP_ENDPOINTS);
+      let bootstrapSeedMirrors = discoveryDisabledByUrl
+        ? []
+        : parseBootstrapEnvironmentList(import.meta.env.VITE_BOOTSTRAP_SEED_MIRRORS);
+      if (discoveryDisabledByUrl) {
+        addLog('Remote discovery and HTTP bootstrap sources disabled by ?discovery=false; cached and manually imported bindings remain available.');
+      }
       const releaseManifestValue = import.meta.env.VITE_BOOTSTRAP_RELEASE_KEY_MANIFEST?.trim();
       let bootstrapReleaseKeyManifest: unknown;
       if (releaseManifestValue) {

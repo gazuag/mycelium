@@ -79,6 +79,61 @@ async function chooseServerUseMode(page: Page, mode: 'server-assisted' | 'peer-o
   }).check();
 }
 
+test('discovery=false starts a fresh identity without remote discovery connections', async ({ browser, baseURL }) => {
+  const context = await browser.newContext();
+  try {
+    const page = await context.newPage();
+    await page.addInitScript(() => {
+      localStorage.setItem('myceliumServerUseMode', 'server-assisted');
+      const attempts: string[] = [];
+      const remoteFetchAttempts: string[] = [];
+      Object.assign(globalThis, {
+        __SIGNAL_WS_ATTEMPTS__: attempts,
+        __REMOTE_DISCOVERY_FETCH_ATTEMPTS__: remoteFetchAttempts
+      });
+      const NativeWebSocket = window.WebSocket;
+      window.WebSocket = new Proxy(NativeWebSocket, {
+        construct(target, args, newTarget) {
+          const requestedUrl = new URL(String(args[0]), window.location.href);
+          const isLoopback = requestedUrl.hostname === 'localhost'
+            || requestedUrl.hostname === '127.0.0.1'
+            || requestedUrl.hostname === '::1';
+          if (!isLoopback) {
+            attempts.push(requestedUrl.href);
+            throw new Error('Test blocked a remote WebSocket before network access');
+          }
+          return Reflect.construct(target, args, newTarget);
+        }
+      });
+      const nativeFetch = window.fetch.bind(window);
+      window.fetch = async (input, init) => {
+        const requestedUrl = new URL(input instanceof Request ? input.url : String(input), window.location.href);
+        if (requestedUrl.hostname === 'discover.unfilter.ing') {
+          remoteFetchAttempts.push(requestedUrl.href);
+          throw new Error('Test blocked a remote discovery fetch before network access');
+        }
+        return nativeFetch(input, init);
+      };
+    });
+
+    const appUrl = new URL('?discovery=false', baseURL ?? 'http://127.0.0.1:8080').toString();
+    await page.goto(appUrl);
+    await page.waitForFunction(() => Boolean(window.__MYCELIUM_E2E__?.state().identityId));
+
+    expect((await state(page))?.serverUseMode).toBe('peer-only');
+    expect((await state(page))?.signallingStatus).toBe('disabled');
+    expect(await page.evaluate(() =>
+      (globalThis as typeof globalThis & { __SIGNAL_WS_ATTEMPTS__?: string[] }).__SIGNAL_WS_ATTEMPTS__ ?? []
+    )).toEqual([]);
+    expect(await page.evaluate(() =>
+      (globalThis as typeof globalThis & { __REMOTE_DISCOVERY_FETCH_ATTEMPTS__?: string[] }).__REMOTE_DISCOVERY_FETCH_ATTEMPTS__ ?? []
+    )).toEqual([]);
+    expect((await state(page))?.logs.join('\\n')).not.toContain('Connecting to signalling endpoint');
+  } finally {
+    await context.close();
+  }
+});
+
 test('two browsers establish a direct data channel using encrypted WebSocket signalling', async ({ browser, baseURL }, testInfo) => {
   const temporaryDirectory = await mkdtemp(join(tmpdir(), 'mycelium-browser-encrypted-signalling-'));
   let signalServer: ChildProcess | undefined;

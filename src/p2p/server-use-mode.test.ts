@@ -1,7 +1,9 @@
 import { describe, expect, it } from 'vitest';
 import {
   DEFAULT_SERVER_USE_MODE,
+  isDiscoveryDisabledByQuery,
   loadServerUseMode,
+  resolveInitialServerUseMode,
   parseServerUseMode,
   saveServerUseMode,
   SERVER_USE_MODE_STORAGE_KEY
@@ -18,6 +20,19 @@ describe('server use mode', () => {
     expect(DEFAULT_SERVER_USE_MODE).toBe('server-assisted');
     expect(loadServerUseMode(storage)).toBe('server-assisted');
     expect(parseServerUseMode('unexpected')).toBe('server-assisted');
+  });
+
+  it('lets discovery=false override a saved server-assisted mode on initial load', () => {
+    const storage = {
+      getItem: (key: string) => key === SERVER_USE_MODE_STORAGE_KEY ? 'server-assisted' : null
+    };
+
+    expect(isDiscoveryDisabledByQuery('?discovery=false')).toBe(true);
+    expect(isDiscoveryDisabledByQuery('?discovery=true')).toBe(false);
+    expect(resolveInitialServerUseMode('?discovery=false', storage)).toBe('peer-only');
+    expect(resolveInitialServerUseMode('?discovery=False', storage)).toBe('peer-only');
+    expect(resolveInitialServerUseMode('?discovery=true', storage)).toBe('server-assisted');
+    expect(resolveInitialServerUseMode('', storage)).toBe('server-assisted');
   });
 
   it('persists and restores peer-only and server-assisted selections', () => {

@@ -5,6 +5,36 @@ signalling/discovery database, transport-binding namespace, and Circuit Relay
 v2 identity. It must not publish or retrieve bindings from the production
 network.
 
+## Current libp2p alpha Preview
+
+On 2026-12-12, the Cloudflare Preview build for `dev` was switched to the
+existing isolated IPv4 libp2p alpha network:
+
+- Namespace: `mycelium:libp2p-mainnet`.
+- Signalling and discovery: `wss://discover.unfilter.ing:8446`.
+- Signed HTTPS bootstrap source: `https://discover.unfilter.ing:8447/bootstrap.json`.
+- Circuit Relay v2 helper: TCP 9445, with the dev relay identity below.
+- Dedicated always-on Python bootstrap peer: UDP 43092.
+- Browser peer introductions are enabled for this alpha network.
+
+The dev services at TCP 8444 and namespace `mycelium:dev` remain isolated and
+available for earlier development experiments; the Cloudflare Preview no
+longer targets them. The 8446 discovery service and 8447 signed source serve
+the alpha namespace and are separate from production.
+
+### Start with remote discovery disabled
+
+Open `https://dev.unfilter.ing/?discovery=false` to start the page in peer-only
+mode before any discovery connection is opened. This overrides a saved
+server-assisted setting for that page load, blocks the signalling WebSocket,
+and skips configured remote HTTPS bootstrap endpoints and seed mirrors. The
+app can still use cached or manually imported signed peer bindings. This URL
+does not erase or replace the browser's identity; use a fresh browser profile
+for a new identity, or create one from Settings while this mode is active.
+Remove the query parameter to restore full server-assisted startup on a later
+load. A manually selected server-assisted mode can reconnect signalling for
+the current page, while remote HTTP bootstrap remains disabled until reload.
+
 ## Backend services
 
 The isolated services run on the existing `discover.unfilter.ing` host, but
@@ -36,11 +66,13 @@ Set these for **Preview builds only** (the `dev` branch). Keep the Production
 build variables and `main` branch configuration unchanged.
 
 ```dotenv
-VITE_SIGNAL_SERVER_URL=wss://discover.unfilter.ing:8444
+VITE_SIGNAL_SERVER_URL=wss://discover.unfilter.ing:8446
 VITE_EXTRA_SIGNAL_ORIGIN=
 VITE_LIBP2P_RUNTIME_ENABLED=true
-VITE_LIBP2P_NETWORK_NAMESPACE=mycelium:dev
+VITE_LIBP2P_NETWORK_NAMESPACE=mycelium:libp2p-mainnet
 VITE_LIBP2P_RELAY_MULTIADDR=/dns4/discover.unfilter.ing/tcp/9445/tls/ws/p2p/12D3KooWS1eC5KpfGUx4tuQoJ4hhmh58L2B9wZCgqi6bRC2HmnEP
+VITE_BOOTSTRAP_ENDPOINTS=https://discover.unfilter.ing:8447/bootstrap.json
+VITE_BOOTSTRAP_PEER_INTRODUCTIONS_ENABLED=true
 ```
 
 Keep `VITE_METERED_APP_DOMAIN` and `VITE_METERED_API_KEY` available to both
