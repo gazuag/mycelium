@@ -2765,14 +2765,17 @@ function App() {
     }
     const existing = contactsRef.current.find((c) => c.fingerprint === peerId);
     if (existing) return;
+    const connected = objectTransportRef.current?.connectedPeers().includes(peerId) ?? false;
+    const connectedAt = connected ? new Date().toISOString() : undefined;
     const contact: Contact = {
       publicKey: peerId,
       fingerprint: peerId,
       addedAt: new Date().toISOString(),
       followed: false,
       follower: false,
-      online: false,
-      connected: false,
+      online: connected,
+      connected,
+      ...(connectedAt ? { lastSeen: connectedAt } : {})
     };
     await saveContact(contact);
     const nextContacts = dedupeContactsByFingerprint([...contactsRef.current, contact]);
@@ -2847,10 +2850,11 @@ function App() {
   const startPeerAttemptTimeout = (
     peerId: string,
     timeoutMs = 30_000,
-    direction: 'inbound' | 'outbound' = 'outbound'
+    direction: 'inbound' | 'outbound' = 'outbound',
+    allowBeyondPreferredTarget = false
   ) => {
     if (peerAttemptTimeoutsRef.current.has(peerId)) return true;
-    if (!peerCapacityRef.current?.reserve(peerId, direction)) return false;
+    if (!peerCapacityRef.current?.reserve(peerId, direction, allowBeyondPreferredTarget)) return false;
     if (objectTransportRef.current?.connectedPeers().includes(peerId)) return true;
     activePeerAttemptsRef.current.add(peerId);
     const attemptObservationId = newConnectionAttemptObservationId();
@@ -3621,8 +3625,7 @@ function App() {
   };
 
   useEffect(() => {
-    if (!identity?.id || !contactsLoaded) return;
-    if (serverUseMode !== 'server-assisted') return;
+    if (!identity?.id) return;
 
     const capacity = new PeerConnectionCapacity(
       () => objectTransportRef.current?.connectedPeers() ?? [],
@@ -3631,6 +3634,16 @@ function App() {
       DEFAULT_PREFERRED_CONNECTION_TARGET
     );
     peerCapacityRef.current = capacity;
+    return () => {
+      if (peerCapacityRef.current === capacity) peerCapacityRef.current = null;
+    };
+  }, [identity?.id]);
+
+  useEffect(() => {
+    if (!identity?.id || !contactsLoaded || serverUseMode !== 'server-assisted') return;
+    const capacity = peerCapacityRef.current;
+    if (!capacity) return;
+
     const recovery = new PeerRecoveryCoordinator({
       getConnectedPeers: () => objectTransportRef.current?.connectedPeers() ?? [],
       getPendingPeerIds: () => capacity.getPendingPeerIds(),
@@ -3688,7 +3701,6 @@ function App() {
       for (const resolve of peerRecoveryAttemptResolversRef.current.values()) resolve(false);
       peerRecoveryAttemptResolversRef.current.clear();
       if (peerRecoveryRef.current === recovery) peerRecoveryRef.current = null;
-      if (peerCapacityRef.current === capacity) peerCapacityRef.current = null;
     };
   }, [identity?.id, contactsLoaded, serverUseMode]);
 
@@ -4036,6 +4048,7 @@ function App() {
     });
     let refreshInFlight = false;
     let refreshPending = false;
+    let bootstrapCandidatesReadyForContactDials = false;
     type TransportBindingCandidate = {
       fingerprint: string;
       record: import('./crypto/transport-binding').SignedTransportBinding;
@@ -4082,7 +4095,10 @@ function App() {
       ]);
       if (!active) return;
       hasActiveAddressLease = sessionModule.hasActiveTransportBindingAddress;
-      const localTestHelpers = import.meta.env.DEV && import.meta.env.VITE_E2E_TEST_API === 'true'
+      const useLocalTestNodeFactory = import.meta.env.DEV
+        && import.meta.env.VITE_E2E_TEST_API === 'true'
+        && import.meta.env.VITE_LIBP2P_LOCAL_TEST_NODE !== 'false';
+      const localTestHelpers = useLocalTestNodeFactory
         ? await import('./integration/helpers/local-libp2p-node')
         : null;
       const localTestNodeFactory = localTestHelpers?.createLocalBrowserLibp2pNode;
@@ -4249,12 +4265,16 @@ function App() {
             settlePeerRecoveryAttempt(fingerprint, false);
             return false;
           }
-          if ((peerCapacityRef.current?.getOccupiedCount()
+          const occupiedPeerCount = peerCapacityRef.current?.getOccupiedCount()
             ?? objectTransportRef.current?.connectedPeers().length
-            ?? 0) >= DEFAULT_PREFERRED_CONNECTION_TARGET) {
-            addLog(`Libp2p session to ${fingerprint} deferred: preferred connection target is full`);
+            ?? 0;
+          if (occupiedPeerCount >= DEFAULT_PREFERRED_CONNECTION_TARGET && !bootstrapInitiator) {
+            addLog(`Libp2p session to ${fingerprint} deferred: preferred connection target is full (occupied=${occupiedPeerCount}, target=${DEFAULT_PREFERRED_CONNECTION_TARGET})`);
             settlePeerRecoveryAttempt(fingerprint, false);
             return false;
+          }
+          if (occupiedPeerCount >= DEFAULT_PREFERRED_CONNECTION_TARGET && bootstrapInitiator) {
+            addLog(`Bootstrap seed ${fingerprint} is using a reserved slot above the preferred connection target (occupied=${occupiedPeerCount})`);
           }
           if (current && !externalPeerManagersRef.current.has(current)) {
             closeAndRemoveAuthenticatedPeerManager(fingerprint, current);
@@ -4281,7 +4301,7 @@ function App() {
           if (forceBootstrapInitiation) {
             addLog('Using the signed bootstrap seed to initiate a server-independent connection to ' + fingerprint);
           }
-          if (!startPeerAttemptTimeout(fingerprint, 30_000, 'outbound')) {
+          if (!startPeerAttemptTimeout(fingerprint, 30_000, 'outbound', bootstrapInitiator)) {
             addLog(`Libp2p session to ${fingerprint} deferred: application peer capacity is full`);
             return false;
           }
@@ -4345,6 +4365,11 @@ function App() {
       libp2pPeerConnectRef.current = connectPeer;
 
       refreshContacts = async () => {
+        if (!active) return;
+        if (!bootstrapCandidatesReadyForContactDials) {
+          refreshPending = true;
+          return;
+        }
         if (refreshInFlight) {
           refreshPending = true;
           return;
@@ -4792,6 +4817,7 @@ function App() {
         addLog(`Bootstrap source refresh failed: ${error instanceof Error ? error.message : String(error)}`);
       }).finally(scheduleBootstrapRefresh);
       await bootstrapCandidatesReady;
+      bootstrapCandidatesReadyForContactDials = true;
       await refreshContacts();
     };
 
@@ -5078,6 +5104,7 @@ function App() {
     }
 
     const existing = contacts.find((contact) => contact.fingerprint === fingerprint || contact.publicKey === publicKey);
+    const connectedNow = objectTransportRef.current?.connectedPeers().includes(fingerprint) ?? false;
     const contact: Contact = {
       publicKey,
       fingerprint,
@@ -5085,10 +5112,10 @@ function App() {
       addedAt: existing?.addedAt ?? new Date().toISOString(),
       followed: true,
       follower: existing?.follower,
-      online: existing?.online ?? false,
-      connected: existing?.connected ?? false,
+      online: connectedNow || existing?.online === true,
+      connected: connectedNow,
       lastConnectionStatus: existing?.lastConnectionStatus,
-      lastSeen: existing?.lastSeen,
+      lastSeen: connectedNow ? new Date().toISOString() : existing?.lastSeen,
       profile: existing?.profile,
       lastReadAt: existing?.lastReadAt
     };
@@ -5144,7 +5171,16 @@ function App() {
       addedAt: new Date().toISOString(),
       followed: false
     };
-    const updated = { ...baseContact, publicKey: normalizedId, fingerprint, followed: !baseContact.followed };
+    const connectedNow = objectTransportRef.current?.connectedPeers().includes(fingerprint) ?? false;
+    const updated = {
+      ...baseContact,
+      publicKey: normalizedId,
+      fingerprint,
+      followed: !baseContact.followed,
+      online: connectedNow || baseContact.online === true,
+      connected: connectedNow,
+      lastSeen: connectedNow ? new Date().toISOString() : baseContact.lastSeen
+    };
 
     await saveContact(updated);
     setContacts((prev) => {

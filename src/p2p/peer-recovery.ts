@@ -117,7 +117,11 @@ export class PeerConnectionCapacity {
     );
   }
 
-  reserve(peerId: string, direction: 'inbound' | 'outbound'): boolean {
+  reserve(
+    peerId: string,
+    direction: 'inbound' | 'outbound',
+    allowBeyondPreferredTarget = false
+  ): boolean {
     if (!peerId.trim()) return false;
     const connected = new Set(this.getConnectedPeers());
     if (connected.has(peerId) || this.reservations.has(peerId)) return true;
@@ -126,7 +130,9 @@ export class PeerConnectionCapacity {
     if (occupied.size >= this.hardMaximum || this.reservations.size >= this.maxConcurrentAttempts) {
       return false;
     }
-    if (direction === 'outbound' && occupied.size >= this.preferredTarget) return false;
+    if (direction === 'outbound'
+      && occupied.size >= this.preferredTarget
+      && !allowBeyondPreferredTarget) return false;
     this.reservations.add(peerId);
     return true;
   }

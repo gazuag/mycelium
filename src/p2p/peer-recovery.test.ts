@@ -402,6 +402,22 @@ describe('PeerConnectionCapacity', () => {
     expect(established).toHaveLength(DEFAULT_PREFERRED_CONNECTION_TARGET);
   });
 
+  it('allows bootstrap peers above the preferred target but respects the hard maximum', () => {
+    const established = Array.from(
+      { length: DEFAULT_PREFERRED_CONNECTION_TARGET },
+      (_, index) => `connected-${index}`
+    );
+    const capacity = new PeerConnectionCapacity(() => established);
+
+    expect(capacity.reserve('seed-peer', 'outbound')).toBe(false);
+    expect(capacity.reserve('seed-peer', 'outbound', true)).toBe(true);
+    expect(capacity.getOccupiedCount()).toBe(DEFAULT_PREFERRED_CONNECTION_TARGET + 1);
+
+    const full = Array.from({ length: 20 }, (_, index) => `full-${index}`);
+    const hardLimited = new PeerConnectionCapacity(() => full, 20, 4, DEFAULT_PREFERRED_CONNECTION_TARGET);
+    expect(hardLimited.reserve('seed-peer', 'outbound', true)).toBe(false);
+  });
+
   it('counts established and pending inbound/outbound connections against the hard limit', () => {
     const established = Array.from({ length: 19 }, (_, index) => `connected-${index}`);
     const capacity = new PeerConnectionCapacity(() => established, 20, 4, 20);
