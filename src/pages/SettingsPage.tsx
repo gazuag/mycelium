@@ -730,7 +730,7 @@ export function SettingsPage({
         <section>
           <h3>Bootstrap bindings</h3>
           <p className="note">
-            Export shares this browser's public signed transport address only. Imported bindings are stored as local candidates, not contacts, and are not automatically re-shared. Connecting through them requires the opt-in libp2p runtime. Private/LAN import and browser LAN discovery are not supported pending a policy decision.
+            An @handle identifies a Mycelium identity, but does not contain its network address. With discovery disabled, the first connection needs a signed binding from the configured bootstrap source, a verified cached binding, or a manually imported binding. After connecting, authenticated peers can introduce other peers. Export shares this browser's public signed transport address only. Imported bindings are stored as local candidates, not contacts, and are not automatically re-shared. Connecting through them requires the opt-in libp2p runtime. Private/LAN import and browser LAN discovery are not supported pending a policy decision.
           </p>
           <label>
             Paste a signed transport binding JSON

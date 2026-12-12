@@ -25,15 +25,16 @@ the alpha namespace and are separate from production.
 ### Start with remote discovery disabled
 
 Open `https://dev.unfilter.ing/?discovery=false` to start the page in peer-only
-mode before any discovery connection is opened. This overrides a saved
-server-assisted setting for that page load, blocks the signalling WebSocket,
-and skips configured remote HTTPS bootstrap endpoints and seed mirrors. The
-app can still use cached or manually imported signed peer bindings. This URL
-does not erase or replace the browser's identity; use a fresh browser profile
-for a new identity, or create one from Settings while this mode is active.
-Remove the query parameter to restore full server-assisted startup on a later
-load. A manually selected server-assisted mode can reconnect signalling for
-the current page, while remote HTTP bootstrap remains disabled until reload.
+mode before any discovery signalling connection is opened. This overrides a
+saved server-assisted setting for that page load and blocks the signalling
+WebSocket on port 8446. The app still fetches the explicitly configured signed
+HTTPS bootstrap source on port 8447; that separate source supplies the first
+peer's signed dial address without using discovery signalling. This URL does
+not erase or replace the browser's identity; use a fresh browser profile for a
+new identity, or create one from Settings while this mode is active. Remove
+the query parameter to restore full server-assisted startup on a later load.
+A manually selected server-assisted mode can reconnect signalling for the
+current page.
 
 ## Backend services
 

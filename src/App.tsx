@@ -4487,14 +4487,10 @@ function App() {
 
       if (!refreshContacts) throw new Error('Libp2p contact refresh was not initialized');
       libp2pRefreshContactsRef.current = refreshContacts;
-      const bootstrapEndpoints = discoveryDisabledByUrl
-        ? []
-        : parseBootstrapEnvironmentList(import.meta.env.VITE_BOOTSTRAP_ENDPOINTS);
-      let bootstrapSeedMirrors = discoveryDisabledByUrl
-        ? []
-        : parseBootstrapEnvironmentList(import.meta.env.VITE_BOOTSTRAP_SEED_MIRRORS);
+      const bootstrapEndpoints = parseBootstrapEnvironmentList(import.meta.env.VITE_BOOTSTRAP_ENDPOINTS);
+      let bootstrapSeedMirrors = parseBootstrapEnvironmentList(import.meta.env.VITE_BOOTSTRAP_SEED_MIRRORS);
       if (discoveryDisabledByUrl) {
-        addLog('Remote discovery and HTTP bootstrap sources disabled by ?discovery=false; cached and manually imported bindings remain available.');
+        addLog('Discovery signalling is disabled by ?discovery=false; configured signed HTTPS bootstrap sources remain available.');
       }
       const releaseManifestValue = import.meta.env.VITE_BOOTSTRAP_RELEASE_KEY_MANIFEST?.trim();
       let bootstrapReleaseKeyManifest: unknown;
@@ -5110,7 +5106,16 @@ function App() {
       requestPeerOffer(fingerprint, manager, socket);
       addLog(`Attempting connection to ${fingerprint}`);
     } else if (serverUseModeRef.current === 'peer-only') {
-      addLog('Peer added. Peer-only mode cannot establish a new connection without server-assisted signalling.');
+      pendingLibp2pPeerIdsRef.current.add(fingerprint);
+      const refreshBindings = libp2pRefreshContactsRef.current;
+      if (refreshBindings) {
+        void refreshBindings().catch((error: unknown) => {
+          addLog(`Peer-only binding lookup failed for ${fingerprint}: ${error instanceof Error ? error.message : String(error)}`);
+        });
+        addLog(`Peer added. Checking local signed transport bindings for ${fingerprint}; discovery remains disabled.`);
+      } else {
+        addLog(`Peer added. Queued local signed-binding lookup for ${fingerprint}; discovery remains disabled.`);
+      }
     } else {
       addLog('Peer added. Waiting for signalling connection to connect.');
     }

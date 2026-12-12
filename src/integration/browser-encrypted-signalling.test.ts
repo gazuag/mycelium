@@ -87,9 +87,11 @@ test('discovery=false starts a fresh identity without remote discovery connectio
       localStorage.setItem('myceliumServerUseMode', 'server-assisted');
       const attempts: string[] = [];
       const remoteFetchAttempts: string[] = [];
+      const bootstrapFetchAttempts: string[] = [];
       Object.assign(globalThis, {
         __SIGNAL_WS_ATTEMPTS__: attempts,
-        __REMOTE_DISCOVERY_FETCH_ATTEMPTS__: remoteFetchAttempts
+        __REMOTE_DISCOVERY_FETCH_ATTEMPTS__: remoteFetchAttempts,
+        __BOOTSTRAP_FETCH_ATTEMPTS__: bootstrapFetchAttempts
       });
       const NativeWebSocket = window.WebSocket;
       window.WebSocket = new Proxy(NativeWebSocket, {
@@ -108,6 +110,12 @@ test('discovery=false starts a fresh identity without remote discovery connectio
       const nativeFetch = window.fetch.bind(window);
       window.fetch = async (input, init) => {
         const requestedUrl = new URL(input instanceof Request ? input.url : String(input), window.location.href);
+        if (requestedUrl.hostname === 'discover.unfilter.ing'
+          && requestedUrl.port === '8447'
+          && requestedUrl.pathname === '/bootstrap.json') {
+          bootstrapFetchAttempts.push(requestedUrl.href);
+          throw new Error('Test blocked the signed bootstrap fetch before network access');
+        }
         if (requestedUrl.hostname === 'discover.unfilter.ing') {
           remoteFetchAttempts.push(requestedUrl.href);
           throw new Error('Test blocked a remote discovery fetch before network access');
@@ -119,6 +127,9 @@ test('discovery=false starts a fresh identity without remote discovery connectio
     const appUrl = new URL('?discovery=false', baseURL ?? 'http://127.0.0.1:8080').toString();
     await page.goto(appUrl);
     await page.waitForFunction(() => Boolean(window.__MYCELIUM_E2E__?.state().identityId));
+    await page.waitForFunction(() => window.__MYCELIUM_E2E__?.state().logs.some((entry) =>
+      entry.startsWith('Bootstrap summary:')
+    ));
 
     expect((await state(page))?.serverUseMode).toBe('peer-only');
     expect((await state(page))?.signallingStatus).toBe('disabled');
@@ -128,7 +139,30 @@ test('discovery=false starts a fresh identity without remote discovery connectio
     expect(await page.evaluate(() =>
       (globalThis as typeof globalThis & { __REMOTE_DISCOVERY_FETCH_ATTEMPTS__?: string[] }).__REMOTE_DISCOVERY_FETCH_ATTEMPTS__ ?? []
     )).toEqual([]);
+    const expectedBootstrapUrls = (process.env.MYCELIUM_TEST_BOOTSTRAP_ENDPOINTS ?? '')
+      .split(',').map((url) => url.trim()).filter(Boolean);
+    expect(await page.evaluate(() =>
+      (globalThis as typeof globalThis & { __BOOTSTRAP_FETCH_ATTEMPTS__?: string[] }).__BOOTSTRAP_FETCH_ATTEMPTS__ ?? []
+    )).toEqual(expectedBootstrapUrls);
     expect((await state(page))?.logs.join('\\n')).not.toContain('Connecting to signalling endpoint');
+
+    await page.getByRole('button', { name: 'Settings', exact: true }).click();
+    await page.getByLabel('Peer address').fill('@UnmagicalUnhumidIglooLeadsUncoarseInsects');
+    await page.getByRole('button', { name: 'Follow peer' }).click();
+    await page.waitForFunction(() => window.__MYCELIUM_E2E__?.state().logs.some((entry) =>
+      entry.includes('No verified libp2p transport binding is available for')
+    ));
+    const logs = (await state(page))?.logs.join('\\n') ?? '';
+    expect(logs.includes('Checking local signed transport bindings')
+      || logs.includes('Queued local signed-binding lookup')).toBe(true);
+    expect(logs).toContain('No verified libp2p transport binding is available for');
+    expect(logs).not.toContain('Peer-only mode cannot establish a new connection without server-assisted signalling');
+    expect(await page.evaluate(() =>
+      (globalThis as typeof globalThis & { __SIGNAL_WS_ATTEMPTS__?: string[] }).__SIGNAL_WS_ATTEMPTS__ ?? []
+    )).toEqual([]);
+    expect(await page.evaluate(() =>
+      (globalThis as typeof globalThis & { __REMOTE_DISCOVERY_FETCH_ATTEMPTS__?: string[] }).__REMOTE_DISCOVERY_FETCH_ATTEMPTS__ ?? []
+    )).toEqual([]);
   } finally {
     await context.close();
   }
