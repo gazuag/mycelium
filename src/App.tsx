@@ -61,6 +61,8 @@ import {
   recordConnectionOpened,
   recordFindForwarding,
   recordValidatedObjectSupply,
+  loadObjectSupplyObservations,
+  type ObjectSupplyObservation,
   type PeerIdentityEvidence
 } from './p2p/local-observations';
 import { wrapFindTransport } from './object-layer/find-transport-adapter';
@@ -150,7 +152,8 @@ import { createLocalIdentityRecord, loadOrCreateLocalIdentity } from './identity
 import { parsePeerId } from './utils/peerId';
 import { parseAddPeerInvitePath } from './utils/addPeerInvite';
 import { buildLocalDirectReplyCounts } from './utils/localReplyCounts';
-import { composeHomeFeed } from './utils/homeFeed';
+import { composeHomeFeed, countRecentFollowedPosts, diversifyHomeFeedPosts } from './utils/homeFeed';
+import { combinePeerPopularityScores, estimateLocalPeerPopularity } from './p2p/peer-popularity';
 import { mentionsPresentInText } from './utils/postMentions';
 import { MAX_POST_CONTENT_LENGTH } from './object-layer/post-state';
 import { isObjectExpired } from './object-layer/envelope';
@@ -169,7 +172,7 @@ import {
   parseObjectStorageLimitMb
 } from './object-layer/storage-gc';
 import {
-  DEFAULT_HOME_FEED_INJECTION_THRESHOLDS,
+  DEFAULT_HOME_FEED_TARGET_PER_HOUR,
   HomeFeedInjectionScheduler,
   homeFeedInjectionStorageKey,
   parseHomeFeedInjectionState
@@ -347,19 +350,44 @@ function observeValidatedObjectSupply(
   reportError: (message: string) => void,
   resolveSupplierIdentity: (peerId: string) => Promise<PeerIdentityEvidence>
 ) {
-  void resolveSupplierIdentity(peerId)
-    .catch((error: unknown) => {
+  const contentObject = object.object_type === 'mycelium.post'
+    || object.object_type === 'mycelium.recommendation';
+  const payload = object.payload && typeof object.payload === 'object' && !Array.isArray(object.payload)
+    ? object.payload as Record<string, unknown>
+    : {};
+  const replyToAuthor = typeof payload.reply_to_author === 'string' ? payload.reply_to_author : undefined;
+  const resolveAuthorPeerId = async (value: string | undefined): Promise<string | undefined> => {
+    if (!value) return undefined;
+    if (isPeerFingerprint(value)) return value.toLowerCase();
+    try {
+      return await deriveFingerprint(value);
+    } catch {
+      return undefined;
+    }
+  };
+  void Promise.all([
+    resolveSupplierIdentity(peerId).catch((error: unknown) => {
       reportError(`Failed to verify supplier identity for ${peerId}: ${error instanceof Error ? error.message : String(error)}`);
       return { kind: 'session' as const, peerId };
-    })
-    .then((supplierIdentity) => recordValidatedObjectSupply(
-      peerId,
-      object.object_id,
-      object.author,
-      Date.now(),
-      { objectType: object.object_type, supplierIdentity }
-    ))
-    .catch((error: unknown) => reportError(`Failed to record validated object supply from ${peerId}: ${error instanceof Error ? error.message : String(error)}`));
+    }),
+    contentObject ? resolveAuthorPeerId(object.author) : Promise.resolve(undefined),
+    contentObject ? resolveAuthorPeerId(replyToAuthor) : Promise.resolve(undefined)
+  ]).then(([supplierIdentity, objectAuthorPeerId, replyToAuthorPeerId]) => recordValidatedObjectSupply(
+    peerId,
+    object.object_id,
+    object.author,
+    Date.now(),
+    {
+      objectType: object.object_type,
+      supplierIdentity,
+      ...(objectAuthorPeerId ? { objectAuthorPeerId } : {}),
+      ...(replyToAuthorPeerId ? { replyToAuthorPeerId } : {})
+    }
+  )).then(() => {
+    if (contentObject && typeof window !== 'undefined') {
+      window.dispatchEvent(new Event('mycelium:peer-popularity-updated'));
+    }
+  }).catch((error: unknown) => reportError(`Failed to record validated object supply from ${peerId}: ${error instanceof Error ? error.message : String(error)}`));
 }
 
 function App() {
@@ -416,6 +444,8 @@ function App() {
     recommendations: [],
     discovery: []
   });
+  const followedPostsInLastHourRef = useRef(0);
+  const followedPostIdsRef = useRef<Set<string>>(new Set());
   const discoveryDisabledByUrl = useRef(isDiscoveryDisabledByQuery(window.location.search)).current;
   const [serverUseMode, setServerUseMode] = useState<ServerUseMode>(() =>
     resolveInitialServerUseMode(window.location.search)
@@ -558,6 +588,8 @@ function App() {
   const [discoveryReplyPosts, setDiscoveryReplyPosts] = useState<LocalPostView[]>([]);
   const [possiblePeerIds, setPossiblePeerIds] = useState<string[]>([]);
   const [popularPeers, setPopularPeers] = useState<PopularPeerWithIdentityProfile[]>([]);
+  const [peerPopularityObservations, setPeerPopularityObservations] = useState<ObjectSupplyObservation[]>([]);
+  const [peerPopularityRevision, setPeerPopularityRevision] = useState(0);
   const [conversationSummaries, setConversationSummaries] = useState<ConversationSummary[]>([]);
   const [conversationPreviews, setConversationPreviews] = useState<Record<string, string>>({});
   const [conversationListLoading, setConversationListLoading] = useState(false);
@@ -584,13 +616,8 @@ function App() {
   });
   const [recommendationRevision, setRecommendationRevision] = useState(0);
   const [homeFeedInjectionRevision, setHomeFeedInjectionRevision] = useState(0);
-  const [homeFeedInjectionFrequencies, setHomeFeedInjectionFrequencies] = useState<{
-    recommendation: number;
-    discovery: number;
-  }>({
-    recommendation: DEFAULT_HOME_FEED_INJECTION_THRESHOLDS.recommendation,
-    discovery: DEFAULT_HOME_FEED_INJECTION_THRESHOLDS.discovery
-  });
+  const [homeFeedTargetPerHour, setHomeFeedTargetPerHour] = useState(DEFAULT_HOME_FEED_TARGET_PER_HOUR);
+  const [homeFeedClock, setHomeFeedClock] = useState(() => Date.now());
   const [newPostContent, setNewPostContent] = useState('');
   const [newPostTags, setNewPostTags] = useState('');
   const [objectTestPeerId, setObjectTestPeerId] = useState('');
@@ -831,6 +858,26 @@ function App() {
     });
   }, []);
 
+  useEffect(() => {
+    const refreshPopularity = () => setPeerPopularityRevision((revision) => revision + 1);
+    window.addEventListener('mycelium:peer-popularity-updated', refreshPopularity);
+    return () => window.removeEventListener('mycelium:peer-popularity-updated', refreshPopularity);
+  }, []);
+
+  useEffect(() => {
+    let active = true;
+    if (!identity?.id) {
+      setPeerPopularityObservations([]);
+      return () => { active = false; };
+    }
+    void loadObjectSupplyObservations().then((observations) => {
+      if (active) setPeerPopularityObservations(observations);
+    }).catch((error: unknown) => {
+      if (active) console.warn('Local peer popularity could not be loaded:', error);
+    });
+    return () => { active = false; };
+  }, [identity?.id, peerPopularityRevision]);
+
   const getRecommendationSummary = (postId: string): RecommendationSummary => {
     const followedAuthors = contactsRef.current.filter((contact) => contact.followed).map((contact) => contact.publicKey);
     return recommendationIndexRef.current.getSummary(postId, followedAuthors, identityRef.current?.publicKey);
@@ -1039,10 +1086,7 @@ function App() {
   useEffect(() => {
     if (!identity) {
       homeFeedInjectionSchedulerRef.current = null;
-      setHomeFeedInjectionFrequencies({
-        recommendation: DEFAULT_HOME_FEED_INJECTION_THRESHOLDS.recommendation,
-        discovery: DEFAULT_HOME_FEED_INJECTION_THRESHOLDS.discovery
-      });
+      setHomeFeedTargetPerHour(DEFAULT_HOME_FEED_TARGET_PER_HOUR);
       return;
     }
 
@@ -1056,10 +1100,7 @@ function App() {
           addLog(`Home feed injection schedule persistence failed: ${error instanceof Error ? error.message : String(error)}`);
         }
       });
-      setHomeFeedInjectionFrequencies({
-        recommendation: initialState.recommendationThreshold,
-        discovery: initialState.discoveryThreshold
-      });
+      setHomeFeedTargetPerHour(initialState.targetPerHour);
       setHomeFeedInjectionRevision((revision) => revision + 1);
     } catch (error) {
       homeFeedInjectionSchedulerRef.current = null;
@@ -1067,26 +1108,18 @@ function App() {
     }
   }, [identity?.id, addLog]);
 
-  const handleSaveInjectionFrequencies = useCallback((
-    recommendationFrequency: number,
-    discoveryFrequency: number
-  ) => {
+  const handleSaveHomeFeedTarget = useCallback((targetPerHour: number) => {
     const scheduler = homeFeedInjectionSchedulerRef.current;
     if (!scheduler) {
-      addLog('Home feed injection settings are unavailable until the schedule is loaded.');
+      addLog('Home feed settings are unavailable until the schedule is loaded.');
       return;
     }
     try {
-      const changed = scheduler.setThresholds(recommendationFrequency, discoveryFrequency);
-      if (!changed) return;
-      const next = scheduler.getState();
-      setHomeFeedInjectionFrequencies({
-        recommendation: next.recommendationThreshold,
-        discovery: next.discoveryThreshold
-      });
+      if (!scheduler.setTargetPerHour(targetPerHour)) return;
+      setHomeFeedTargetPerHour(targetPerHour);
       setHomeFeedInjectionRevision((revision) => revision + 1);
     } catch (error) {
-      addLog(`Home feed injection settings could not be saved: ${error instanceof Error ? error.message : String(error)}`);
+      addLog(`Home feed target could not be saved: ${error instanceof Error ? error.message : String(error)}`);
     }
   }, [addLog]);
 
@@ -1164,68 +1197,27 @@ function App() {
   }, [addLog]);
 
   const recordNewEligibleHomePosts = useCallback((incomingViews: LocalPostView[]) => {
-    const scheduler = homeFeedInjectionSchedulerRef.current;
-    const localIdentity = identityRef.current;
-    if (!scheduler || !localIdentity) return;
-
     const activeIncomingViews = filterDeletedPostViews(incomingViews, deletedPostIdsRef.current);
     const activePostViews = filterDeletedPostViews(postViewsRef.current, deletedPostIdsRef.current);
-    const knownIds = new Set(activePostViews.map((post) => post.object.object_id));
-    const followedKeys = new Set([
-      ...contactsRef.current
-        .filter((contact) => contact.followed)
-        .flatMap((contact) => [contact.fingerprint, contact.publicKey]),
-      localIdentity.id,
-      localIdentity.publicKey
-    ]);
-    const eligibleIds = new Set(selectFollowedPosts(
-      [...activePostViews, ...activeIncomingViews],
-      followedKeys
-    )
-      .filter((post) =>
-        !blockedPeersRef.current.has(post.object.author)
-        && !blockedPeersRef.current.has(post.authorFingerprint)
-        && !hiddenPostIdsRef.current.has(post.object.object_id)
-        && !hiddenDiscoveryIdsRef.current.has(post.object.object_id)
-        && post.hidden !== true
-      )
-      .map((post) => post.object.object_id));
-    const candidates = {
-      recommendations: homeFeedInjectionCandidatesRef.current.recommendations
-        .map((post) => post.object.object_id),
-      discovery: homeFeedInjectionCandidatesRef.current.discovery
-        .map((post) => post.object.object_id)
-    };
-
-    let changed = false;
-    for (const post of activeIncomingViews) {
-      const postId = post.object.object_id;
-      if (knownIds.has(postId) || !eligibleIds.has(postId)) continue;
-      try {
-        changed = scheduler.recordNewEligiblePost(postId, candidates) || changed;
-      } catch (error) {
-        addLog(`Home feed injection scheduling failed for ${postId}: ${error instanceof Error ? error.message : String(error)}`);
-      }
-    }
     postViewsRef.current = activeIncomingViews.reduce(upsertLocalPostView, activePostViews);
-    if (changed) setHomeFeedInjectionRevision((revision) => revision + 1);
-  }, [addLog]);
+  }, []);
 
-  const flushPendingHomeFeedInjections = useCallback(() => {
+  const reconcileHomeFeedInjections = useCallback(() => {
     const scheduler = homeFeedInjectionSchedulerRef.current;
     if (!scheduler) return;
-    const candidates = {
-      recommendations: homeFeedInjectionCandidatesRef.current.recommendations
-        .map((post) => post.object.object_id),
-      discovery: homeFeedInjectionCandidatesRef.current.discovery
-        .map((post) => post.object.object_id)
-    };
     try {
-      if (scheduler.flushPendingInjections(candidates)) {
+      if (scheduler.reconcile(
+        followedPostsInLastHourRef.current,
+        followedPostIdsRef.current,
+        {
+          recommendations: homeFeedInjectionCandidatesRef.current.recommendations.map((post) => post.object.object_id),
+          discovery: homeFeedInjectionCandidatesRef.current.discovery.map((post) => post.object.object_id)
+        }
+      )) {
         setHomeFeedInjectionRevision((revision) => revision + 1);
       }
     } catch (error) {
-      addLog(`Pending Home feed injection could not be scheduled: ${error instanceof Error ? error.message : String(error)}`);
+      addLog(`Home feed reconciliation failed: ${error instanceof Error ? error.message : String(error)}`);
     }
   }, [addLog]);
 
@@ -5682,10 +5674,9 @@ function App() {
 
   const visibleHomePosts = useMemo(() => {
     const followedContacts = contacts.filter((contact) => contact.followed);
-    const followedAuthorKeys = new Set([
-      ...followedContacts.flatMap((contact) => [contact.fingerprint, contact.publicKey]),
-      ...(identity ? [identity.id, identity.publicKey] : [])
-    ]);
+    const followedAuthorKeys = new Set(
+      followedContacts.flatMap((contact) => [contact.fingerprint, contact.publicKey])
+    );
     const followedKeyDiagnostics = [...new Set(followedContacts.map((contact) => contact.publicKey).filter(Boolean))]
       .slice(0, 3)
       .map((publicKey) => `${publicKey.slice(0, 12)}…:${followedAuthorKeys.has(publicKey)}`);
@@ -5698,33 +5689,44 @@ function App() {
     const afterFilterCount = postViews.filter((post) =>
       authoredByFollowed(post) && !isHiddenPost(post) && !isBlockedPost(post)
     ).length;
+    const now = homeFeedClock;
     const baseline = selectFollowedPosts(visiblePostPool, followedAuthorKeys);
+    const followedPostsInLastHour = countRecentFollowedPosts(baseline, now);
+    const followedPostIds = new Set(baseline.map((post) => post.object.object_id));
+    followedPostsInLastHourRef.current = followedPostsInLastHour;
+    followedPostIdsRef.current = followedPostIds;
+
+    const alreadyInjectedIds = new Set(
+      homeFeedInjectionSchedulerRef.current?.getState().injections.map((injection) => injection.postId) ?? []
+    );
     const recommendationCandidates = selectRecommendationCandidates(
       visiblePostPool,
       getRecommendationSummary,
       {
-        capacity: Math.floor(baseline.length * 20 / 70),
+        capacity: Math.max(0, homeFeedTargetPerHour - followedPostsInLastHour),
         localIdentity: identity?.publicKey ?? '',
-        feedDay: new Date().toISOString().slice(0, 10),
+        feedDay: new Date(now).toISOString().slice(0, 13),
         followedAuthorKeys,
-        alreadySelectedIds: new Set(baseline.map((post) => post.object.object_id)),
+        alreadySelectedIds: new Set([...followedPostIds, ...alreadyInjectedIds]),
         isHidden: isHiddenPost,
         isBlocked: isBlockedPost
       }
+    ).sort((left, right) =>
+      Date.parse(right.object.created_at) - Date.parse(left.object.created_at)
+      || left.object.object_id.localeCompare(right.object.object_id)
     );
     const selectedIds = new Set([
-      ...baseline.map((post) => post.object.object_id),
-      ...recommendationCandidates.map((post) => post.object.object_id)
+      ...followedPostIds,
+      ...recommendationCandidates.map((post) => post.object.object_id),
+      ...alreadyInjectedIds
     ]);
+    const discoveryCandidates = diversifyHomeFeedPosts(
+      [...visibleDiscoveryPosts].filter((post) => !selectedIds.has(post.object.object_id)),
+      `${identity?.id ?? 'anonymous'}:${Math.floor(now / (60 * 60 * 1000))}`
+    );
     homeFeedInjectionCandidatesRef.current = {
       recommendations: recommendationCandidates,
-      discovery: [...visibleDiscoveryPosts]
-        .filter((post) => !selectedIds.has(post.object.object_id))
-        .sort((left, right) =>
-          (locallyKnownReplyCounts.get(right.object.object_id) ?? 0) - (locallyKnownReplyCounts.get(left.object.object_id) ?? 0)
-          || Date.parse(right.object.created_at) - Date.parse(left.object.created_at)
-          || left.object.object_id.localeCompare(right.object.object_id)
-        )
+      discovery: discoveryCandidates
     };
     const computedHomePosts = composeHomeFeed({
       baseline,
@@ -5739,16 +5741,80 @@ function App() {
     }
     addLog(`Home feed selector: total posts=${postViews.length} followed=${followedPostCount} after-filter=${afterFilterCount} final=${computedHomePosts.length}`);
     return computedHomePosts;
-  }, [postViews, discoveryPosts, contacts, identity, blockedPeerSet, hiddenPostIds, hiddenDiscoveryIds, recommendationRevision, homeFeedInjectionRevision, locallyKnownReplyCounts]);
+  }, [postViews, discoveryPosts, contacts, identity, blockedPeerSet, hiddenPostIds, hiddenDiscoveryIds, recommendationRevision, homeFeedInjectionRevision, homeFeedTargetPerHour, homeFeedClock, locallyKnownReplyCounts]);
 
   const homeFeedInjectionCandidateRevision = [
+    String(followedPostsInLastHourRef.current),
+    ...[...followedPostIdsRef.current].sort(),
+    '::',
     ...homeFeedInjectionCandidatesRef.current.recommendations.map((post) => post.object.object_id),
     '::',
     ...homeFeedInjectionCandidatesRef.current.discovery.map((post) => post.object.object_id)
   ].join('|');
   useEffect(() => {
-    flushPendingHomeFeedInjections();
-  }, [homeFeedInjectionCandidateRevision, identity?.id, flushPendingHomeFeedInjections]);
+    reconcileHomeFeedInjections();
+  }, [homeFeedInjectionCandidateRevision, identity?.id, homeFeedTargetPerHour, reconcileHomeFeedInjections]);
+
+  useEffect(() => {
+    if (!identity?.id) return;
+    const interval = window.setInterval(() => setHomeFeedClock(Date.now()), 60_000);
+    return () => window.clearInterval(interval);
+  }, [identity?.id]);
+
+  const localPeerPopularity = useMemo(() => {
+    const localPackages = postViews.map((post) => {
+      const payload = post.object.payload && typeof post.object.payload === 'object' && !Array.isArray(post.object.payload)
+        ? post.object.payload as Record<string, unknown>
+        : {};
+      const replyAuthor = typeof payload.reply_to_author === 'string' ? payload.reply_to_author : undefined;
+      const replyContact = replyAuthor
+        ? contacts.find((contact) => contact.fingerprint === replyAuthor || contact.publicKey === replyAuthor)
+        : undefined;
+      const replyPeerId = replyContact?.fingerprint
+        ?? (replyAuthor && isPeerFingerprint(replyAuthor) ? replyAuthor.toLowerCase() : undefined);
+      return {
+        object_id: post.object.object_id,
+        author_peer_id: post.authorFingerprint,
+        ...(replyPeerId ? { reply_to_author_peer_id: replyPeerId } : {})
+      };
+    });
+    return estimateLocalPeerPopularity(
+      peerPopularityObservations,
+      Date.now(),
+      localPackages,
+      identity?.id ? new Set([identity.id]) : new Set()
+    );
+  }, [peerPopularityObservations, postViews, contacts, identity?.id]);
+
+  const combinedPopularPeers = useMemo(() => {
+    const combinedScores = combinePeerPopularityScores(popularPeers, localPeerPopularity);
+    return combinedScores
+      .filter((peer) => peer.peer_id !== identity?.id && !blockedPeerSet.has(peer.peer_id))
+      .map((peer) => {
+        const serverPeer = popularPeers.find((candidate) => candidate.peer_id === peer.peer_id);
+        const knownContact = contacts.find((candidate) => (
+          candidate.fingerprint === peer.peer_id || candidate.publicKey === peer.peer_id
+        ));
+        return {
+          ...peer,
+          ...(serverPeer?.identity_profile
+            ? { identity_profile: serverPeer.identity_profile }
+            : knownContact?.identityObject
+              ? { identity_profile: knownContact.identityObject }
+              : {})
+        };
+      });
+  }, [popularPeers, localPeerPopularity, contacts, identity?.id, blockedPeerSet]);
+
+  const suggestedPeoplePeerIds = useMemo(() => {
+    const peerIds = new Set([
+      ...possiblePeerIds,
+      ...localPeerPopularity.map((peer) => peer.peer_id)
+    ]);
+    return [...peerIds].filter((peerId) => (
+      peerId !== identity?.id && !blockedPeerSet.has(peerId)
+    ));
+  }, [possiblePeerIds, localPeerPopularity, identity?.id, blockedPeerSet]);
 
   const profileContact = profileContactId ? contactsRef.current.find((contact) => contact.fingerprint === profileContactId || contact.publicKey === profileContactId) : undefined;
   const profileAuthorIds = new Set([profileContactId, profileContact?.fingerprint, profileContact?.publicKey].filter((value): value is string => Boolean(value)));
@@ -7643,8 +7709,8 @@ function App() {
             discoveryPosts={discoverFeedPosts}
             replyCounts={locallyKnownReplyCounts}
             contacts={visibleContacts}
-            suggestedPeerIds={possiblePeerIds}
-            popularPeers={popularPeers}
+            suggestedPeerIds={suggestedPeoplePeerIds}
+            popularPeers={combinedPopularPeers}
             myPeerId={identity.id}
             myPublicKey={identity.publicKey}
             myDisplayName={myProfile.displayName}
@@ -7814,9 +7880,8 @@ function App() {
             onSaveServerUseMode={handleSaveServerUseMode}
             connectedPeers={connectedPeersCount}
             syncStatus={syncStatus}
-            recommendationFrequency={homeFeedInjectionFrequencies.recommendation}
-            discoveryFrequency={homeFeedInjectionFrequencies.discovery}
-            onSaveInjectionFrequencies={handleSaveInjectionFrequencies}
+            targetPerHour={homeFeedTargetPerHour}
+            onSaveHomeFeedTarget={handleSaveHomeFeedTarget}
             publishToDiscovery={publishToDiscovery}
             onSavePublishToDiscovery={handleSavePublishToDiscovery}
             objectStorageLimitMb={objectStorageLimitMb}

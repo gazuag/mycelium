@@ -22,9 +22,8 @@ describe('SettingsPage', () => {
         onSaveServerUseMode={vi.fn(() => true)}
         connectedPeers={1}
         syncStatus="synced"
-        recommendationFrequency={2}
-        discoveryFrequency={6}
-        onSaveInjectionFrequencies={vi.fn()}
+        targetPerHour={10}
+        onSaveHomeFeedTarget={vi.fn()}
         publishToDiscovery
         onSavePublishToDiscovery={vi.fn(() => true)}
         objectStorageLimitMb={500}
@@ -71,19 +70,12 @@ describe('SettingsPage', () => {
     expect(markup).toContain('Follow peer by address');
     expect(markup).toContain('aria-label="Peer address"');
     expect(markup).toContain('>Follow peer</button>');
-    expect(markup).toContain('Recommendations frequency');
-    expect(markup).toContain('Discovery frequency');
-    expect(markup).toContain('aria-label="Recommendations frequency"');
-    expect(markup).toContain('aria-label="Discovery frequency"');
-    expect(markup).toContain('value="2"');
-    expect(markup).toContain('value="6"');
-    expect(markup).toContain('Set to 0 to disable recommendation injections.');
-    expect(markup).toContain('Set to 0 to disable Discovery injections.');
-    expect(markup.match(/type="number" min="0" step="1"/g)).toHaveLength(2);
-    expect(markup).toContain('aria-label="Decrease Recommendations frequency"');
-    expect(markup).toContain('aria-label="Increase Recommendations frequency"');
-    expect(markup).toContain('aria-label="Decrease Discovery frequency"');
-    expect(markup).toContain('aria-label="Increase Discovery frequency"');
+    expect(markup).toContain('New posts per hour');
+    expect(markup).toContain('aria-label="New posts per hour"');
+    expect(markup).toContain('value="10"');
+    expect(markup).toContain('Recent posts from people you follow come first');
+    expect(markup).toContain('Set to 0 to show followed posts only.');
+    expect(markup.match(/type="number" min="0" max="100" step="1"/g)).toHaveLength(1);
     expect(markup).toContain('>Save Settings</button>');
     expect(markup).toContain('<h3>Object storage</h3>');
     expect(markup).toContain('aria-label="Maximum object storage (MB)"');
@@ -113,7 +105,7 @@ describe('SettingsPage', () => {
 
     const settingsPanelEnd = markup.indexOf('</div><div class="card">', markup.indexOf('<h3>Settings</h3>'));
     expect(settingsPanelEnd).toBeGreaterThan(markup.indexOf('<h3>Settings</h3>'));
-    expect(markup.indexOf('Recommendations frequency')).toBeLessThan(settingsPanelEnd);
+    expect(markup.indexOf('New posts per hour')).toBeLessThan(settingsPanelEnd);
     expect(markup.indexOf('Follow peer by address')).toBeLessThan(settingsPanelEnd);
     expect(markup.indexOf('<h3>Diagnostics</h3>')).toBeGreaterThan(settingsPanelEnd);
     expect(markup.indexOf('Fingerprint')).toBeGreaterThan(markup.indexOf('<h3>Diagnostics</h3>'));

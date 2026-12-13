@@ -73,6 +73,8 @@ export interface ObjectSupplyObservation {
   object_type: string;
   object_author: string;
   object_author_verified: true;
+  object_author_peer_id?: string;
+  reply_to_author_peer_id?: string;
   validated: true;
   first_observed_at: string;
   last_observed_at: string;
@@ -83,6 +85,8 @@ export interface ObjectSupplyObservation {
 export interface ObjectSupplyMetadata {
   objectType?: string;
   supplierIdentity?: PeerIdentityEvidence;
+  objectAuthorPeerId?: string;
+  replyToAuthorPeerId?: string;
 }
 
 export interface LocalObservationExport {
@@ -351,6 +355,10 @@ export async function recordValidatedObjectSupply(
   validateId(objectId, 'object id', 256);
   validateId(objectAuthor, 'object author', 512);
   const objectType = validateId(metadata.objectType ?? 'unknown', 'object type', 128);
+  const objectAuthorPeerId = metadata.objectAuthorPeerId;
+  if (objectAuthorPeerId) validatePeerId(objectAuthorPeerId);
+  const replyToAuthorPeerId = metadata.replyToAuthorPeerId;
+  if (replyToAuthorPeerId) validatePeerId(replyToAuthorPeerId);
   const supplierIdentity = metadata.supplierIdentity ?? { kind: 'session', peerId: supplierPeerId };
   validatePeerIdentity(supplierPeerId, supplierIdentity);
   const supplierPublicKey = supplierIdentity.kind === 'verified'
@@ -380,20 +388,32 @@ export async function recordValidatedObjectSupply(
       if (previous?.object_author && previous.object_author !== objectAuthor) {
         throw new Error('Object author changed for an existing supplier/object observation');
       }
+      if (previous?.object_author_peer_id && objectAuthorPeerId
+        && previous.object_author_peer_id !== objectAuthorPeerId) {
+        throw new Error('Verified object author peer ID changed for an existing observation');
+      }
+      if (previous?.reply_to_author_peer_id && replyToAuthorPeerId
+        && previous.reply_to_author_peer_id !== replyToAuthorPeerId) {
+        throw new Error('Reply target peer ID changed for an existing observation');
+      }
 
       const deduplicated = previous
         && now - Date.parse(previous.last_observed_at) < OBJECT_SUPPLY_DEDUPE_MS;
       const identityUpgrade = Boolean(supplierPublicKey && previous?.supplier_public_key !== supplierPublicKey);
       const typeUpgrade = Boolean(previous && (!previous.object_type || previous.object_type === 'unknown') && objectType !== 'unknown');
+      const authorPeerUpgrade = Boolean(objectAuthorPeerId && !previous?.object_author_peer_id);
+      const replyPeerUpgrade = Boolean(replyToAuthorPeerId && !previous?.reply_to_author_peer_id);
       if (deduplicated) {
-        if (!identityUpgrade && !typeUpgrade) return previous;
+        if (!identityUpgrade && !typeUpgrade && !authorPeerUpgrade && !replyPeerUpgrade) return previous;
         return {
           ...previous,
           ...(identityUpgrade ? {
             supplier_identity_kind: 'verified' as const,
             supplier_public_key: supplierPublicKey
           } : {}),
-          ...(typeUpgrade ? { object_type: objectType } : {})
+          ...(typeUpgrade ? { object_type: objectType } : {}),
+          ...(authorPeerUpgrade ? { object_author_peer_id: objectAuthorPeerId } : {}),
+          ...(replyPeerUpgrade ? { reply_to_author_peer_id: replyToAuthorPeerId } : {})
         };
       }
 
@@ -408,6 +428,8 @@ export async function recordValidatedObjectSupply(
         object_type: storedObjectType,
         object_author: objectAuthor,
         object_author_verified: true,
+        ...(objectAuthorPeerId ? { object_author_peer_id: objectAuthorPeerId } : {}),
+        ...(replyToAuthorPeerId ? { reply_to_author_peer_id: replyToAuthorPeerId } : {}),
         validated: true,
         first_observed_at: previous?.first_observed_at ?? timestamp,
         last_observed_at: timestamp,

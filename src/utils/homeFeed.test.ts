@@ -1,27 +1,31 @@
 import { describe, expect, it, vi } from 'vitest';
 import type { LocalPostView, RecommendationSummary } from '../object-layer';
-import { composeHomeFeed } from './homeFeed';
+import { composeHomeFeed, countRecentFollowedPosts, diversifyHomeFeedPosts, sortHomeFeedPosts } from './homeFeed';
 import {
+  DEFAULT_HOME_FEED_TARGET_PER_HOUR,
   EMPTY_HOME_FEED_INJECTION_STATE,
-  DEFAULT_HOME_FEED_INJECTION_THRESHOLDS,
   HomeFeedInjectionScheduler,
   homeFeedInjectionStorageKey,
-  isValidInjectionThreshold,
+  isValidHomeFeedTarget,
   parseHomeFeedInjectionState
 } from './homeFeedInjection';
 
-function makePost(id: string, createdAt = '2026-10-01T00:00:00.000Z'): LocalPostView {
+function makePost(
+  id: string,
+  author = 'author-a',
+  createdAt = '2026-12-13T10:00:00.000Z'
+): LocalPostView {
   return {
     object: {
       object_id: id,
       object_type: 'mycelium.post',
-      author: `author-${id}`,
+      author,
       created_at: createdAt,
-      payload: { content: id },
-      signature: '',
+      payload: { content: id, tags: [] },
+      signature: 'signature',
       replication_policy: {}
     },
-    authorFingerprint: `fingerprint-${id}`
+    authorFingerprint: author
   };
 }
 
@@ -34,220 +38,126 @@ const summary = (postId: string): RecommendationSummary => ({
   recommended_by_me: false
 });
 
-const candidates = {
-  recommendations: ['recommended-0', 'recommended-1', 'recommended-2', 'recommended-3'],
-  discovery: ['discovery-0', 'discovery-1']
-};
-
-function sorted(feed: ReturnType<typeof composeHomeFeed>) {
-  return [...feed].sort((left, right) =>
-    (right.injectedAt ?? Date.parse(right.object.created_at))
-    - (left.injectedAt ?? Date.parse(left.object.created_at))
-  );
-}
-
-describe('Home feed injection scheduling and ordering', () => {
-  it('defaults legacy and new identities to recommendation 2 and Discovery 6', () => {
-    const legacyState = parseHomeFeedInjectionState(JSON.stringify({
-      recommendationPostsSinceInjection: 4,
-      discoveryPostsSinceInjection: 5,
-      injections: []
-    }));
-
-    expect(DEFAULT_HOME_FEED_INJECTION_THRESHOLDS).toEqual({ recommendation: 2, discovery: 6 });
-    expect(legacyState.recommendationThreshold).toBe(2);
-    expect(legacyState.discoveryThreshold).toBe(6);
-    expect(parseHomeFeedInjectionState(null)).toMatchObject({
+describe('hourly Home feed injection', () => {
+  it('defaults to ten new posts per hour and migrates older threshold settings', () => {
+    expect(DEFAULT_HOME_FEED_TARGET_PER_HOUR).toBe(10);
+    expect(EMPTY_HOME_FEED_INJECTION_STATE).toEqual({ targetPerHour: 10, injections: [] });
+    expect(parseHomeFeedInjectionState(JSON.stringify({
       recommendationThreshold: 2,
-      discoveryThreshold: 6
+      discoveryThreshold: 6,
+      recommendationPostsSinceInjection: 3,
+      discoveryPostsSinceInjection: 7,
+      injections: [{ postId: 'old-injection', source: 'discovery', injectedAt: 123 }]
+    }))).toEqual({
+      targetPerHour: 10,
+      injections: [{ postId: 'old-injection', source: 'discovery', injectedAt: 123 }]
     });
   });
 
-  it('persists configured frequencies through reload and isolates each identity', () => {
-    const storage = new Map<string, string>();
-    const aliceKey = homeFeedInjectionStorageKey('alice');
-    const bobKey = homeFeedInjectionStorageKey('bob');
-    const alice = new HomeFeedInjectionScheduler(EMPTY_HOME_FEED_INJECTION_STATE, (state) => {
-      storage.set(aliceKey, JSON.stringify(state));
-    });
-    alice.setThresholds(4, 0);
-
-    const restoredAlice = parseHomeFeedInjectionState(storage.get(aliceKey) ?? null);
-    const restoredBob = parseHomeFeedInjectionState(storage.get(bobKey) ?? null);
-
-    expect(aliceKey).not.toBe(bobKey);
-    expect(restoredAlice).toMatchObject({ recommendationThreshold: 4, discoveryThreshold: 0 });
-    expect(restoredBob).toMatchObject({ recommendationThreshold: 2, discoveryThreshold: 6 });
-  });
-
-  it('rejects negative, fractional, empty, and non-finite frequencies', () => {
-    expect([0, 1, 2, Number.MAX_SAFE_INTEGER].every(isValidInjectionThreshold)).toBe(true);
-    expect([-1, 1.5, Number.NaN, Number.POSITIVE_INFINITY].some(isValidInjectionThreshold)).toBe(false);
-    expect(isValidInjectionThreshold(Number.NaN)).toBe(false);
+  it('validates a target from zero through one hundred', () => {
+    expect([0, 1, 10, 100].every(isValidHomeFeedTarget)).toBe(true);
+    expect([-1, 1.5, 101, Number.NaN, Number.POSITIVE_INFINITY].some(isValidHomeFeedTarget)).toBe(false);
     const scheduler = new HomeFeedInjectionScheduler(EMPTY_HOME_FEED_INJECTION_STATE, vi.fn());
-    expect(() => scheduler.setThresholds(-1, 6)).toThrow('non-negative whole numbers');
-    expect(() => scheduler.setThresholds(2.5, 6)).toThrow('non-negative whole numbers');
+    expect(() => scheduler.setTargetPerHour(101)).toThrow('between 0 and 100');
   });
 
-  it('uses independent configured thresholds and disables overdue injections at zero', () => {
-    const scheduler = new HomeFeedInjectionScheduler(EMPTY_HOME_FEED_INJECTION_STATE, vi.fn());
-    scheduler.setThresholds(1, 3);
-    scheduler.recordNewEligiblePost('followed-1', candidates, 10);
-    expect(scheduler.getState().injections).toEqual([]);
-    scheduler.recordNewEligiblePost('followed-2', candidates, 20);
-    expect(scheduler.getState().injections).toEqual([
-      { postId: 'recommended-0', source: 'recommendation', injectedAt: 20 }
-    ]);
-    expect(scheduler.getState().recommendationPostsSinceInjection).toBe(0);
-    expect(scheduler.getState().discoveryPostsSinceInjection).toBe(2);
-
-    scheduler.recordNewEligiblePost('followed-3', { recommendations: [], discovery: [] }, 30);
-    scheduler.recordNewEligiblePost('followed-4', { recommendations: [], discovery: [] }, 40);
-    expect(scheduler.getState().discoveryPostsSinceInjection).toBe(4);
-    scheduler.setThresholds(0, 0);
-    expect(scheduler.getState().discoveryPostsSinceInjection).toBe(0);
-    expect(scheduler.flushPendingInjections(candidates, 50)).toBe(false);
-    scheduler.recordNewEligiblePost('followed-5', candidates, 50);
-    expect(scheduler.getState().injections).toHaveLength(1);
-
-    scheduler.setThresholds(1, 2);
-    expect(scheduler.getState().recommendationPostsSinceInjection).toBe(0);
-    expect(scheduler.getState().discoveryPostsSinceInjection).toBe(0);
-    scheduler.recordNewEligiblePost('followed-6', candidates, 60);
-    expect(scheduler.getState().injections).toHaveLength(1);
-    scheduler.recordNewEligiblePost('followed-7', candidates, 70);
-    expect(scheduler.getState().injections).toEqual([
-      { postId: 'recommended-0', source: 'recommendation', injectedAt: 20 },
-      { postId: 'recommended-1', source: 'recommendation', injectedAt: 70 }
-    ]);
-    expect(scheduler.getState().discoveryPostsSinceInjection).toBe(2);
-  });
-
-  it('keeps timestamps for existing injection records when frequencies change', () => {
-    const scheduler = new HomeFeedInjectionScheduler(EMPTY_HOME_FEED_INJECTION_STATE, vi.fn());
-    scheduler.recordNewEligiblePost('followed-1', candidates, 10);
-    scheduler.recordNewEligiblePost('followed-2', candidates, 20);
-    scheduler.recordNewEligiblePost('followed-3', candidates, 30);
-    const priorInjections = scheduler.getState().injections;
-
-    scheduler.setThresholds(10, 0);
-
-    expect(scheduler.getState().injections).toBe(priorInjections);
-    expect(scheduler.getState().injections[0]?.injectedAt).toBe(30);
-  });
-
-  it('counts each new eligible post once and injects only after count exceeds each threshold', () => {
-    const scheduler = new HomeFeedInjectionScheduler(EMPTY_HOME_FEED_INJECTION_STATE, vi.fn());
-    for (let index = 1; index <= 2; index += 1) {
-      scheduler.recordNewEligiblePost(`followed-${index}`, candidates, 100 + index);
-    }
-    expect(scheduler.getState().recommendationPostsSinceInjection).toBe(2);
-    expect(scheduler.getState().discoveryPostsSinceInjection).toBe(2);
-    expect(scheduler.getState().injections).toEqual([]);
-
-    expect(scheduler.recordNewEligiblePost('followed-2', candidates, 103)).toBe(false);
-    expect(scheduler.getState().recommendationPostsSinceInjection).toBe(2);
-
-    scheduler.recordNewEligiblePost('followed-3', candidates, 103);
-    expect(scheduler.getState().injections).toEqual([
-      { postId: 'recommended-0', source: 'recommendation', injectedAt: 103 }
-    ]);
-    expect(scheduler.getState().recommendationPostsSinceInjection).toBe(0);
-
-    for (let index = 4; index <= 6; index += 1) {
-      scheduler.recordNewEligiblePost(`followed-${index}`, candidates, 100 + index);
-    }
-    expect(scheduler.getState().injections).toEqual([
-      { postId: 'recommended-0', source: 'recommendation', injectedAt: 103 },
-      { postId: 'recommended-1', source: 'recommendation', injectedAt: 106 }
-    ]);
-    expect(scheduler.getState().discoveryPostsSinceInjection).toBe(6);
-
-    scheduler.recordNewEligiblePost('followed-7', candidates, 107);
-    expect(scheduler.getState().injections).toEqual([
-      { postId: 'recommended-0', source: 'recommendation', injectedAt: 103 },
-      { postId: 'recommended-1', source: 'recommendation', injectedAt: 106 },
-      { postId: 'discovery-0', source: 'discovery', injectedAt: 107 }
-    ]);
-    expect(scheduler.getState().recommendationPostsSinceInjection).toBe(1);
-    expect(scheduler.getState().discoveryPostsSinceInjection).toBe(0);
-  });
-
-  it('does not double-count rapid duplicate deliveries and persists one atomic schedule update per post', () => {
+  it('fills the hourly deficit with a balanced recommendation/discovery mix', () => {
     const persist = vi.fn();
     const scheduler = new HomeFeedInjectionScheduler(EMPTY_HOME_FEED_INJECTION_STATE, persist);
-    for (let index = 0; index < 10; index += 1) {
-      const id = `followed-${index}`;
-      scheduler.recordNewEligiblePost(id, candidates, 500);
-      scheduler.recordNewEligiblePost(id, candidates, 500);
-    }
+    const changed = scheduler.reconcile(4, new Set(['followed-1']), {
+      recommendations: ['rec-1', 'rec-2', 'rec-3', 'rec-4'],
+      discovery: ['disc-1', 'disc-2', 'disc-3', 'disc-4']
+    }, 1_000);
 
-    expect(scheduler.getState().injections.filter((item) => item.source === 'recommendation')).toHaveLength(3);
-    expect(scheduler.getState().injections.filter((item) => item.source === 'discovery')).toHaveLength(1);
-    expect(new Set(scheduler.getState().injections.map((item) => item.postId)).size)
-      .toBe(scheduler.getState().injections.length);
-    expect(scheduler.getState().recommendationPostsSinceInjection).toBe(1);
-    expect(scheduler.getState().discoveryPostsSinceInjection).toBe(3);
-    expect(persist).toHaveBeenCalledTimes(10);
-  });
-
-  it('keeps a crossed threshold pending until a candidate is available', () => {
-    const scheduler = new HomeFeedInjectionScheduler(EMPTY_HOME_FEED_INJECTION_STATE, vi.fn());
-    for (let index = 0; index < 3; index += 1) {
-      scheduler.recordNewEligiblePost(`followed-${index}`, { recommendations: [], discovery: [] }, 300);
-    }
-
-    expect(scheduler.getState().recommendationPostsSinceInjection).toBe(3);
-    expect(scheduler.flushPendingInjections(candidates, 400)).toBe(true);
+    expect(changed).toBe(true);
     expect(scheduler.getState().injections).toEqual([
-      { postId: 'recommended-0', source: 'recommendation', injectedAt: 400 }
+      { postId: 'rec-1', source: 'recommendation', injectedAt: 1_000 },
+      { postId: 'rec-2', source: 'recommendation', injectedAt: 1_000 },
+      { postId: 'rec-3', source: 'recommendation', injectedAt: 1_000 },
+      { postId: 'disc-1', source: 'discovery', injectedAt: 1_000 },
+      { postId: 'disc-2', source: 'discovery', injectedAt: 1_000 },
+      { postId: 'disc-3', source: 'discovery', injectedAt: 1_000 }
     ]);
-    expect(scheduler.getState().recommendationPostsSinceInjection).toBe(0);
+    expect(persist).toHaveBeenCalledTimes(1);
   });
 
-  it('preserves injection timestamps on reload and sorts them chronologically with ordinary posts', () => {
+  it('fills a new user feed from discovery when there are no followed posts', () => {
     const scheduler = new HomeFeedInjectionScheduler(EMPTY_HOME_FEED_INJECTION_STATE, vi.fn());
-    scheduler.recordNewEligiblePost('followed-1', candidates, 10);
-    scheduler.recordNewEligiblePost('followed-2', candidates, 20);
-    scheduler.recordNewEligiblePost('followed-3', candidates, 500);
-    const restored = parseHomeFeedInjectionState(JSON.stringify(scheduler.getState()));
+    scheduler.reconcile(0, new Set(), {
+      recommendations: [],
+      discovery: Array.from({ length: 12 }, (_, index) => `post-${index}`)
+    }, 50_000);
+    expect(scheduler.getState().injections).toHaveLength(10);
+    expect(scheduler.getState().injections.every((item) => item.source === 'discovery')).toBe(true);
+  });
 
-    const baseline = [
-      makePost('baseline-older', '1970-01-01T00:00:00.400Z'),
-      makePost('baseline-newer', '1970-01-01T00:00:00.300Z')
-    ];
-    const compose = (baselinePosts: LocalPostView[]) => composeHomeFeed({
-      baseline: baselinePosts,
-      recommendations: [makePost('recommended-0', '2020-01-01T00:00:00.000Z')],
-      discovery: [],
-      injections: restored.injections,
+  it('clears discovery injections when the user sets the target to zero', () => {
+    const scheduler = new HomeFeedInjectionScheduler({
+      targetPerHour: 10,
+      injections: [{ postId: 'old-discovery', source: 'discovery', injectedAt: 100 }]
+    }, vi.fn());
+    scheduler.setTargetPerHour(0);
+    expect(scheduler.getState()).toEqual({ targetPerHour: 0, injections: [] });
+  });
+
+  it('treats the target as a minimum, never a hard cap on followed posts', () => {
+    const scheduler = new HomeFeedInjectionScheduler(EMPTY_HOME_FEED_INJECTION_STATE, vi.fn());
+    expect(scheduler.reconcile(14, new Set(), {
+      recommendations: ['rec-1'],
+      discovery: ['disc-1']
+    }, 100)).toBe(false);
+    expect(scheduler.getState().injections).toEqual([]);
+  });
+
+  it('counts only recent injections toward the current hour and never injects a package twice', () => {
+    const scheduler = new HomeFeedInjectionScheduler({
+      targetPerHour: 2,
+      injections: [{ postId: 'old', source: 'discovery', injectedAt: 1 }]
+    }, vi.fn());
+    scheduler.reconcile(0, new Set(), {
+      recommendations: ['old', 'rec-new'],
+      discovery: ['disc-new']
+    }, 2 * 60 * 60 * 1000);
+    expect(scheduler.getState().injections).toEqual([
+      { postId: 'old', source: 'discovery', injectedAt: 1 },
+      { postId: 'rec-new', source: 'recommendation', injectedAt: 7_200_000 },
+      { postId: 'disc-new', source: 'discovery', injectedAt: 7_200_000 }
+    ]);
+    expect(scheduler.reconcile(0, new Set(), {
+      recommendations: ['old', 'rec-new'],
+      discovery: ['disc-new']
+    }, 7_200_001)).toBe(false);
+  });
+
+  it('reconciles when the target changes and persists the new value', () => {
+    const persist = vi.fn();
+    const scheduler = new HomeFeedInjectionScheduler(EMPTY_HOME_FEED_INJECTION_STATE, persist);
+    expect(scheduler.setTargetPerHour(4)).toBe(true);
+    expect(scheduler.getState().targetPerHour).toBe(4);
+    expect(scheduler.setTargetPerHour(4)).toBe(false);
+    expect(persist).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps the original package timestamp while local injection time controls feed ordering', () => {
+    const original = makePost('old-discovery', 'peer-a', '2020-01-01T00:00:00.000Z');
+    const feed = composeHomeFeed({
+      baseline: [makePost('followed', 'followed-peer', '2026-12-13T09:00:00.000Z')],
+      recommendations: [],
+      discovery: [original],
+      injections: [{ postId: 'old-discovery', source: 'discovery', injectedAt: 900 }],
       getRecommendationSummary: summary,
       replyCounts: new Map()
     });
-    const initial = sorted(compose(baseline));
-    const later = sorted(compose([
-      makePost('baseline-newest-arrival', '1970-01-01T00:00:00.600Z'),
-      ...baseline
-    ]));
-    const injectionBefore = initial.find((post) => post.object.object_id === 'recommended-0');
-    const injectionAfter = later.find((post) => post.object.object_id === 'recommended-0');
-
-    expect(injectionBefore?.injectedAt).toBe(500);
-    expect(injectionAfter?.injectedAt).toBe(500);
-    expect(initial.map((post) => post.object.object_id)).toEqual(['recommended-0', 'baseline-older', 'baseline-newer']);
-    expect(later.map((post) => post.object.object_id)).toEqual([
-      'baseline-newest-arrival', 'recommended-0', 'baseline-older', 'baseline-newer'
-    ]);
-    expect(baseline.map((post) => post.object.created_at)).toEqual([
-      '1970-01-01T00:00:00.400Z', '1970-01-01T00:00:00.300Z'
-    ]);
+    const injected = feed.find((post) => post.object.object_id === 'old-discovery');
+    expect(injected?.injectedAt).toBe(900);
+    expect(injected?.object.created_at).toBe('2020-01-01T00:00:00.000Z');
   });
 
   it('deduplicates IDs across candidate pools and includes only recorded injection occurrences', () => {
     const feed = composeHomeFeed({
       baseline: [makePost('shared-base'), makePost('followed-1')],
-      recommendations: [makePost('shared-base'), makePost('shared-candidate')],
-      discovery: [makePost('shared-base'), makePost('shared-candidate'), makePost('discovery-high')],
+      recommendations: [makePost('shared-base'), makePost('shared-candidate'), makePost('unrecorded-rec')],
+      discovery: [makePost('shared-base'), makePost('shared-candidate'), makePost('discovery-high'), makePost('unrecorded-discovery')],
       injections: [
         { postId: 'shared-base', source: 'recommendation', injectedAt: 1 },
         { postId: 'shared-candidate', source: 'recommendation', injectedAt: 2 },
@@ -258,8 +168,71 @@ describe('Home feed injection scheduling and ordering', () => {
       replyCounts: new Map([['discovery-high', 10]])
     });
 
-    expect(feed.map((post) => post.object.object_id)).toEqual(['shared-base', 'followed-1', 'shared-candidate', 'discovery-high']);
+    expect(feed.map((post) => post.object.object_id)).toEqual([
+      'shared-base', 'followed-1', 'shared-candidate', 'discovery-high'
+    ]);
     expect(feed.find((post) => post.object.object_id === 'shared-candidate')?.homeFeedSource).toBe('recommendation');
     expect(feed.find((post) => post.object.object_id === 'shared-candidate')?.injectedAt).toBe(2);
+    expect(feed.find((post) => post.object.object_id === 'shared-candidate')?.recommendationSummary)
+      .toEqual(summary('shared-candidate'));
+  });
+
+  it('counts only followed posts inside the rolling hour window', () => {
+    const now = Date.parse('2026-12-13T10:00:00.000Z');
+    expect(countRecentFollowedPosts([
+      makePost('inside', 'peer-a', '2026-12-13T09:30:00.000Z'),
+      makePost('outside', 'peer-a', '2026-12-13T08:59:59.000Z'),
+      makePost('future', 'peer-a', '2026-12-13T10:00:01.000Z')
+    ], now)).toBe(1);
+  });
+
+  it('prioritizes recent followed posts, then keeps injected posts in local arrival order', () => {
+    const now = Date.parse('2026-12-13T10:00:00.000Z');
+    const followedOld = { ...makePost('followed-old', 'followed', '2026-12-13T08:00:00.000Z'), homeFeedSource: 'followed' as const };
+    const followedNew = { ...makePost('followed-new', 'followed', '2026-12-13T09:30:00.000Z'), homeFeedSource: 'followed' as const };
+    const recommendation = { ...makePost('recommendation'), homeFeedSource: 'recommendation' as const, injectedAt: now - 5_000 };
+    const discovery = { ...makePost('discovery'), homeFeedSource: 'discovery' as const, injectedAt: now - 5_000 };
+
+    expect(sortHomeFeedPosts([
+      discovery,
+      followedOld,
+      recommendation,
+      followedNew
+    ], now).map((post) => post.object.object_id)).toEqual([
+      'followed-new',
+      'recommendation',
+      'discovery',
+      'followed-old'
+    ]);
+  });
+
+  it('keeps each identity home-feed schedule isolated', () => {
+    expect(homeFeedInjectionStorageKey('alice')).not.toBe(homeFeedInjectionStorageKey('bob'));
+    expect(() => homeFeedInjectionStorageKey(' ')).toThrow('identity ID');
+  });
+
+  it('retries the hourly shortfall when candidates arrive after an empty discovery pool', () => {
+    const scheduler = new HomeFeedInjectionScheduler({ targetPerHour: 2, injections: [] }, vi.fn());
+    expect(scheduler.reconcile(0, new Set(), { recommendations: [], discovery: [] }, 1_000)).toBe(false);
+    expect(scheduler.reconcile(0, new Set(), {
+      recommendations: ['rec-later'],
+      discovery: ['disc-later']
+    }, 2_000)).toBe(true);
+    expect(scheduler.getState().injections.map((item) => item.postId)).toEqual(['rec-later', 'disc-later']);
+  });
+
+  it('interleaves discovery posts from different peers before taking another from the same peer', () => {
+    const posts = [
+      makePost('a1', 'author-a'),
+      makePost('a2', 'author-a'),
+      makePost('a3', 'author-a'),
+      makePost('b1', 'author-b'),
+      makePost('b2', 'author-b'),
+      makePost('c1', 'author-c')
+    ];
+    const diversified = diversifyHomeFeedPosts(posts, 'identity:hour');
+    expect(new Set(diversified.slice(0, 3).map((post) => post.authorFingerprint)).size).toBe(3);
+    expect(diversifyHomeFeedPosts(posts, 'identity:hour').map((post) => post.object.object_id))
+      .toEqual(diversified.map((post) => post.object.object_id));
   });
 });

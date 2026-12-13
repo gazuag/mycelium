@@ -28,9 +28,8 @@ interface SettingsPageProps {
   onSaveServerUseMode: (mode: ServerUseMode) => boolean;
   connectedPeers: number;
   syncStatus: string;
-  recommendationFrequency: number;
-  discoveryFrequency: number;
-  onSaveInjectionFrequencies: (recommendationFrequency: number, discoveryFrequency: number) => void;
+  targetPerHour: number;
+  onSaveHomeFeedTarget: (targetPerHour: number) => void;
   publishToDiscovery: boolean;
   onSavePublishToDiscovery: (enabled: boolean) => boolean;
   objectStorageLimitMb: number;
@@ -71,9 +70,8 @@ export function SettingsPage({
   onSaveServerUseMode,
   connectedPeers,
   syncStatus,
-  recommendationFrequency,
-  discoveryFrequency,
-  onSaveInjectionFrequencies,
+  targetPerHour,
+  onSaveHomeFeedTarget,
   publishToDiscovery,
   onSavePublishToDiscovery,
   objectStorageLimitMb,
@@ -108,10 +106,9 @@ export function SettingsPage({
   const [manualBindingBusy, setManualBindingBusy] = useState(false);
   const [exportedBindingJson, setExportedBindingJson] = useState('');
   const [exportedBindingQr, setExportedBindingQr] = useState('');
-  const [recommendationFrequencyDraft, setRecommendationFrequencyDraft] = useState(String(recommendationFrequency));
-  const [discoveryFrequencyDraft, setDiscoveryFrequencyDraft] = useState(String(discoveryFrequency));
-  const [frequencyError, setFrequencyError] = useState('');
-  const [frequencySaveStatus, setFrequencySaveStatus] = useState('');
+  const [homeFeedTargetDraft, setHomeFeedTargetDraft] = useState(String(targetPerHour));
+  const [homeFeedTargetError, setHomeFeedTargetError] = useState('');
+  const [homeFeedTargetSaveStatus, setHomeFeedTargetSaveStatus] = useState('');
   const [publishSettingError, setPublishSettingError] = useState('');
   const [serverUseModeError, setServerUseModeError] = useState('');
   const [objectStorageLimitDraft, setObjectStorageLimitDraft] = useState(String(objectStorageLimitMb));
@@ -154,9 +151,8 @@ export function SettingsPage({
   }, []);
 
   useEffect(() => {
-    setRecommendationFrequencyDraft(String(recommendationFrequency));
-    setDiscoveryFrequencyDraft(String(discoveryFrequency));
-  }, [recommendationFrequency, discoveryFrequency]);
+    setHomeFeedTargetDraft(String(targetPerHour));
+  }, [targetPerHour]);
 
   useEffect(() => {
     void refreshWebPushStatus();
@@ -613,116 +609,49 @@ export function SettingsPage({
           <h3>Home feed</h3>
           <div className="add-peer-card">
             <label>
-              <strong>Recommendations frequency</strong>
-              <div className="row">
-                <button
-                  className="btn secondary"
-                  type="button"
-                  aria-label="Decrease Recommendations frequency"
-                  onClick={() => {
-                    const current = parseFrequencyDraft(recommendationFrequencyDraft) ?? recommendationFrequency;
-                    setRecommendationFrequencyDraft(String(Math.max(0, current - 1)));
-                    setFrequencyError('');
-                    setFrequencySaveStatus('');
-                  }}
-                >−</button>
-                <input
-                  aria-label="Recommendations frequency"
-                  type="number"
-                  min={0}
-                  step={1}
-                  value={recommendationFrequencyDraft}
-                  onChange={(event) => {
-                    setRecommendationFrequencyDraft(event.currentTarget.value);
-                    setFrequencyError('');
-                    setFrequencySaveStatus('');
-                  }}
-                  onBlur={() => {
-                    const parsed = parseFrequencyDraft(recommendationFrequencyDraft);
-                    setRecommendationFrequencyDraft(String(parsed ?? recommendationFrequency));
-                  }}
-                />
-                <button
-                  className="btn secondary"
-                  type="button"
-                  aria-label="Increase Recommendations frequency"
-                  disabled={(parseFrequencyDraft(recommendationFrequencyDraft) ?? recommendationFrequency) === Number.MAX_SAFE_INTEGER}
-                  onClick={() => {
-                    const current = parseFrequencyDraft(recommendationFrequencyDraft) ?? recommendationFrequency;
-                    setRecommendationFrequencyDraft(String(current + 1));
-                    setFrequencyError('');
-                    setFrequencySaveStatus('');
-                  }}
-                >+</button>
-              </div>
+              <strong>New posts per hour</strong>
+              <input
+                aria-label="New posts per hour"
+                type="number"
+                min={0}
+                max={100}
+                step={1}
+                value={homeFeedTargetDraft}
+                onChange={(event) => {
+                  setHomeFeedTargetDraft(event.currentTarget.value);
+                  setHomeFeedTargetError('');
+                  setHomeFeedTargetSaveStatus('');
+                }}
+                onBlur={() => {
+                  const parsed = parseFrequencyDraft(homeFeedTargetDraft);
+                  setHomeFeedTargetDraft(String(parsed !== undefined && parsed <= 100 ? parsed : targetPerHour));
+                }}
+              />
             </label>
-            <p className="note">Inject a recommendation after this many newly eligible posts have been counted (injection happens when the count exceeds this value). Set to 0 to disable recommendation injections.</p>
-            <label>
-              <strong>Discovery frequency</strong>
-              <div className="row">
-                <button
-                  className="btn secondary"
-                  type="button"
-                  aria-label="Decrease Discovery frequency"
-                  onClick={() => {
-                    const current = parseFrequencyDraft(discoveryFrequencyDraft) ?? discoveryFrequency;
-                    setDiscoveryFrequencyDraft(String(Math.max(0, current - 1)));
-                    setFrequencyError('');
-                    setFrequencySaveStatus('');
-                  }}
-                >−</button>
-                <input
-                  aria-label="Discovery frequency"
-                  type="number"
-                  min={0}
-                  step={1}
-                  value={discoveryFrequencyDraft}
-                  onChange={(event) => {
-                    setDiscoveryFrequencyDraft(event.currentTarget.value);
-                    setFrequencyError('');
-                    setFrequencySaveStatus('');
-                  }}
-                  onBlur={() => {
-                    const parsed = parseFrequencyDraft(discoveryFrequencyDraft);
-                    setDiscoveryFrequencyDraft(String(parsed ?? discoveryFrequency));
-                  }}
-                />
-                <button
-                  className="btn secondary"
-                  type="button"
-                  aria-label="Increase Discovery frequency"
-                  disabled={(parseFrequencyDraft(discoveryFrequencyDraft) ?? discoveryFrequency) === Number.MAX_SAFE_INTEGER}
-                  onClick={() => {
-                    const current = parseFrequencyDraft(discoveryFrequencyDraft) ?? discoveryFrequency;
-                    setDiscoveryFrequencyDraft(String(current + 1));
-                    setFrequencyError('');
-                    setFrequencySaveStatus('');
-                  }}
-                >+</button>
-              </div>
-            </label>
-            <p className="note">Inject a Discovery post after this many newly eligible posts have been counted (injection happens when the count exceeds this value). Set to 0 to disable Discovery injections.</p>
+            <p className="note">
+              Home aims to show this many new posts in a rolling hour. Recent posts from people you follow come first;
+              recommendations and varied discovery posts fill any remaining places. More followed posts can exceed the target.
+              Set to 0 to show followed posts only.
+            </p>
             <div className="row">
               <button
                 className="btn"
                 type="button"
                 onClick={() => {
-                  const recommendationValue = parseFrequencyDraft(recommendationFrequencyDraft);
-                  const discoveryValue = parseFrequencyDraft(discoveryFrequencyDraft);
-                  if (recommendationValue === undefined || discoveryValue === undefined) {
-                    setFrequencyError('Enter a non-negative whole number for both frequencies.');
-                    setFrequencySaveStatus('');
+                  const value = parseFrequencyDraft(homeFeedTargetDraft);
+                  if (value === undefined || value > 100) {
+                    setHomeFeedTargetError('Enter a whole number between 0 and 100.');
+                    setHomeFeedTargetSaveStatus('');
                     return;
                   }
-                  onSaveInjectionFrequencies(recommendationValue, discoveryValue);
-                  setRecommendationFrequencyDraft(String(recommendationValue));
-                  setDiscoveryFrequencyDraft(String(discoveryValue));
-                  setFrequencyError('');
-                  setFrequencySaveStatus('Home feed settings saved.');
+                  onSaveHomeFeedTarget(value);
+                  setHomeFeedTargetDraft(String(value));
+                  setHomeFeedTargetError('');
+                  setHomeFeedTargetSaveStatus('Home feed target saved.');
                 }}
               >Save Settings</button>
-              {frequencyError ? <span className="note" role="alert">{frequencyError}</span> : null}
-              {frequencySaveStatus ? <span className="note" role="status">{frequencySaveStatus}</span> : null}
+              {homeFeedTargetError ? <span className="note" role="alert">{homeFeedTargetError}</span> : null}
+              {homeFeedTargetSaveStatus ? <span className="note" role="status">{homeFeedTargetSaveStatus}</span> : null}
             </div>
           </div>
         </section>

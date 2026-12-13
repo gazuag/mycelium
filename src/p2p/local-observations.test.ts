@@ -148,6 +148,28 @@ describe('local topology observations', () => {
     expect(loaded.find((item) => item.peer_id === VERIFIED_PEER)?.sessions[0].identity).toEqual(verified);
   });
 
+  it('stores verified author and reply-target peer fingerprints with a validated content package', async () => {
+    await recordValidatedObjectSupply(
+      SESSION_PEER,
+      'attention-object',
+      'author-public-key',
+      Date.now(),
+      {
+        objectType: 'mycelium.post',
+        objectAuthorPeerId: SESSION_PEER,
+        replyToAuthorPeerId: VERIFIED_PEER
+      }
+    );
+
+    const [observation] = await loadObjectSupplyObservations();
+    expect(observation).toMatchObject({
+      object_author_peer_id: SESSION_PEER,
+      reply_to_author_peer_id: VERIFIED_PEER,
+      object_type: 'mycelium.post',
+      validated: true
+    });
+  });
+
   it('deduplicates reliable failed attempts and bounds recent failure history', async () => {
     const now = Date.now();
     await recordConnectionFailure(SESSION_PEER, 'attempt-1', now);

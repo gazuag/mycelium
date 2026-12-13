@@ -7,10 +7,7 @@ export interface HomeFeedInjection {
 }
 
 export interface HomeFeedInjectionState {
-  readonly recommendationThreshold: number;
-  readonly discoveryThreshold: number;
-  readonly recommendationPostsSinceInjection: number;
-  readonly discoveryPostsSinceInjection: number;
+  readonly targetPerHour: number;
   readonly injections: readonly HomeFeedInjection[];
 }
 
@@ -19,16 +16,13 @@ export interface HomeFeedInjectionCandidates {
   readonly discovery: readonly string[];
 }
 
-export const DEFAULT_HOME_FEED_INJECTION_THRESHOLDS = {
-  recommendation: 2,
-  discovery: 6
-} as const;
+export const DEFAULT_HOME_FEED_TARGET_PER_HOUR = 10;
+export const HOME_FEED_TARGET_WINDOW_MS = 60 * 60 * 1000;
+export const HOME_FEED_INJECTION_RETENTION_MS = 90 * 24 * 60 * 60 * 1000;
+export const MAX_HOME_FEED_INJECTIONS = 5_000;
 
 export const EMPTY_HOME_FEED_INJECTION_STATE: HomeFeedInjectionState = {
-  recommendationThreshold: DEFAULT_HOME_FEED_INJECTION_THRESHOLDS.recommendation,
-  discoveryThreshold: DEFAULT_HOME_FEED_INJECTION_THRESHOLDS.discovery,
-  recommendationPostsSinceInjection: 0,
-  discoveryPostsSinceInjection: 0,
+  targetPerHour: DEFAULT_HOME_FEED_TARGET_PER_HOUR,
   injections: []
 };
 
@@ -37,12 +31,8 @@ export function homeFeedInjectionStorageKey(identityId: string): string {
   return `myceliumHomeFeedInjections:${identityId}`;
 }
 
-function validCount(value: unknown): value is number {
-  return Number.isSafeInteger(value) && Number(value) >= 0;
-}
-
-export function isValidInjectionThreshold(value: number): boolean {
-  return Number.isSafeInteger(value) && value >= 0;
+export function isValidHomeFeedTarget(value: number): boolean {
+  return Number.isSafeInteger(value) && value >= 0 && value <= 100;
 }
 
 function isInjection(value: unknown): value is HomeFeedInjection {
@@ -65,15 +55,11 @@ export function parseHomeFeedInjectionState(raw: string | null): HomeFeedInjecti
   if (!parsed || typeof parsed !== 'object') {
     throw new Error('Stored Home feed injection state must be an object');
   }
-  const state = parsed as Partial<HomeFeedInjectionState>;
-  const recommendationThreshold = state.recommendationThreshold
-    ?? DEFAULT_HOME_FEED_INJECTION_THRESHOLDS.recommendation;
-  const discoveryThreshold = state.discoveryThreshold
-    ?? DEFAULT_HOME_FEED_INJECTION_THRESHOLDS.discovery;
-  if (!validCount(recommendationThreshold)
-    || !validCount(discoveryThreshold)
-    || !validCount(state.recommendationPostsSinceInjection)
-    || !validCount(state.discoveryPostsSinceInjection)
+  const state = parsed as { targetPerHour?: unknown; injections?: unknown };
+  // Older versions stored two post-count thresholds. Keep their injection history,
+  // but migrate the obsolete thresholds to the new hourly target.
+  const targetPerHour = state.targetPerHour ?? DEFAULT_HOME_FEED_TARGET_PER_HOUR;
+  if (!isValidHomeFeedTarget(Number(targetPerHour))
     || !Array.isArray(state.injections)
     || !state.injections.every(isInjection)) {
     throw new Error('Stored Home feed injection state has an invalid shape');
@@ -83,62 +69,13 @@ export function parseHomeFeedInjectionState(raw: string | null): HomeFeedInjecti
     throw new Error('Stored Home feed injection state contains duplicate post IDs');
   }
   return {
-    recommendationThreshold,
-    discoveryThreshold,
-    recommendationPostsSinceInjection: state.recommendationPostsSinceInjection,
-    discoveryPostsSinceInjection: state.discoveryPostsSinceInjection,
-    injections: state.injections
+    targetPerHour: Number(targetPerHour),
+    injections: Number(targetPerHour) === 0 ? [] : state.injections as HomeFeedInjection[]
   };
-}
-
-function injectIfReady(
-  state: HomeFeedInjectionState,
-  source: HomeFeedInjectionSource,
-  candidates: readonly string[],
-  injectedAt: number,
-  threshold: number
-): HomeFeedInjectionState {
-  const count = source === 'recommendation'
-    ? state.recommendationPostsSinceInjection
-    : state.discoveryPostsSinceInjection;
-  if (threshold === 0 || count <= threshold) return state;
-
-  const alreadyInjected = new Set(state.injections.map((injection) => injection.postId));
-  const postId = candidates.find((candidate) => candidate.length > 0 && !alreadyInjected.has(candidate));
-  if (!postId) return state;
-
-  return {
-    ...state,
-    recommendationPostsSinceInjection: source === 'recommendation' ? 0 : state.recommendationPostsSinceInjection,
-    discoveryPostsSinceInjection: source === 'discovery' ? 0 : state.discoveryPostsSinceInjection,
-    injections: [...state.injections, { postId, source, injectedAt }]
-  };
-}
-
-function flushReadyInjections(
-  state: HomeFeedInjectionState,
-  candidates: HomeFeedInjectionCandidates,
-  now: number
-): HomeFeedInjectionState {
-  const withRecommendation = injectIfReady(
-    state,
-    'recommendation',
-    candidates.recommendations,
-    now,
-    state.recommendationThreshold
-  );
-  return injectIfReady(
-    withRecommendation,
-    'discovery',
-    candidates.discovery,
-    now,
-    withRecommendation.discoveryThreshold
-  );
 }
 
 export class HomeFeedInjectionScheduler {
   private state: HomeFeedInjectionState;
-  private readonly processedPostIds = new Set<string>();
 
   constructor(
     initialState: HomeFeedInjectionState,
@@ -151,49 +88,66 @@ export class HomeFeedInjectionScheduler {
     return this.state;
   }
 
-  recordNewEligiblePost(
-    postId: string,
+  setTargetPerHour(targetPerHour: number): boolean {
+    if (!isValidHomeFeedTarget(targetPerHour)) {
+      throw new Error('Home feed target must be a whole number between 0 and 100');
+    }
+    if (targetPerHour === this.state.targetPerHour) return false;
+    this.commit({
+      ...this.state,
+      targetPerHour,
+      ...(targetPerHour === 0 ? { injections: [] } : {})
+    });
+    return true;
+  }
+
+  reconcile(
+    followedPostsInLastHour: number,
+    followedPostIds: ReadonlySet<string>,
     candidates: HomeFeedInjectionCandidates,
     now = Date.now()
   ): boolean {
-    if (!postId || this.processedPostIds.has(postId)) return false;
-    this.processedPostIds.add(postId);
-    const next = flushReadyInjections({
-      recommendationThreshold: this.state.recommendationThreshold,
-      discoveryThreshold: this.state.discoveryThreshold,
-      recommendationPostsSinceInjection: this.state.recommendationPostsSinceInjection + 1,
-      discoveryPostsSinceInjection: this.state.discoveryPostsSinceInjection + 1,
-      injections: this.state.injections
-    }, candidates, now);
-    this.commit(next);
-    return true;
-  }
-
-  flushPendingInjections(candidates: HomeFeedInjectionCandidates, now = Date.now()): boolean {
-    const next = flushReadyInjections(this.state, candidates, now);
-    if (next === this.state) return false;
-    this.commit(next);
-    return true;
-  }
-
-  setThresholds(recommendationThreshold: number, discoveryThreshold: number): boolean {
-    if (!isValidInjectionThreshold(recommendationThreshold) || !isValidInjectionThreshold(discoveryThreshold)) {
-      throw new Error('Home feed injection thresholds must be non-negative whole numbers');
+    if (!Number.isSafeInteger(followedPostsInLastHour) || followedPostsInLastHour < 0) {
+      throw new Error('Followed post count must be a non-negative whole number');
     }
-    if (recommendationThreshold === this.state.recommendationThreshold
-      && discoveryThreshold === this.state.discoveryThreshold) return false;
-    const next: HomeFeedInjectionState = {
-      ...this.state,
-      recommendationThreshold,
-      discoveryThreshold,
-      recommendationPostsSinceInjection: recommendationThreshold === this.state.recommendationThreshold
-        ? this.state.recommendationPostsSinceInjection
-        : 0,
-      discoveryPostsSinceInjection: discoveryThreshold === this.state.discoveryThreshold
-        ? this.state.discoveryPostsSinceInjection
-        : 0
+    if (!Number.isFinite(now)) throw new Error('Home feed reconciliation time must be finite');
+
+    const recentInjectedIds = new Set(this.state.injections
+      .filter((injection) => !followedPostIds.has(injection.postId)
+        && injection.injectedAt <= now
+        && now - injection.injectedAt < HOME_FEED_TARGET_WINDOW_MS)
+      .map((injection) => injection.postId));
+    const deficit = Math.max(0, this.state.targetPerHour - followedPostsInLastHour - recentInjectedIds.size);
+    if (deficit === 0) return false;
+
+    const alreadyInjected = new Set(this.state.injections.map((injection) => injection.postId));
+    const selected: HomeFeedInjection[] = [];
+    const addFrom = (source: HomeFeedInjectionSource, ids: readonly string[], limit: number) => {
+      for (const postId of ids) {
+        if (selected.length >= deficit || selected.filter((item) => item.source === source).length >= limit) break;
+        if (!postId || alreadyInjected.has(postId) || followedPostIds.has(postId)
+          || selected.some((item) => item.postId === postId)) continue;
+        selected.push({ postId, source, injectedAt: now });
+      }
     };
-    this.commit(next);
+
+    // Prefer a balanced mix when both pools are available, then use either pool
+    // to fill any remaining places.
+    const recommendationQuota = Math.ceil(deficit / 2);
+    const discoveryQuota = deficit - recommendationQuota;
+    addFrom('recommendation', candidates.recommendations, recommendationQuota);
+    addFrom('discovery', candidates.discovery, discoveryQuota);
+    if (selected.length < deficit) {
+      addFrom('recommendation', candidates.recommendations, deficit);
+      addFrom('discovery', candidates.discovery, deficit);
+    }
+    if (selected.length === 0) return false;
+
+    const retained = this.state.injections.filter((injection) => now - injection.injectedAt <= HOME_FEED_INJECTION_RETENTION_MS);
+    this.commit({
+      ...this.state,
+      injections: [...retained, ...selected].slice(-MAX_HOME_FEED_INJECTIONS)
+    });
     return true;
   }
 

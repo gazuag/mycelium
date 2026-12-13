@@ -7,7 +7,7 @@ import { AVATAR_SIZES, IdentityAvatar } from '../components/IdentityAvatar';
 import { PeerRecipientPicker, filterPeersByHandlePrefix, relationshipContacts, peerMentionHandle } from '../components/PeerRecipientPicker';
 import { displayNameOrFallback } from '../utils/fingerprintNames';
 import { activeMentionAt, insertMention, mentionsPresentInText, type ActiveMention } from '../utils/postMentions';
-import type { HomeFeedPost } from '../utils/homeFeed';
+import { sortHomeFeedPosts, type HomeFeedPost } from '../utils/homeFeed';
 import type { IdentityProfilePicture } from '../utils/profile-picture';
 import { MAX_POST_CONTENT_LENGTH } from '../object-layer/post-state';
 import { resizeTextareaToRows } from '../utils/textarea';
@@ -132,12 +132,7 @@ export function HomePage({
   };
 
   const visiblePosts = useMemo(
-    () => [...posts]
-      .sort((left, right) =>
-        (right.injectedAt ?? Date.parse(right.object.created_at))
-        - (left.injectedAt ?? Date.parse(left.object.created_at))
-      )
-      .slice(0, visibleCount),
+    () => sortHomeFeedPosts(posts).slice(0, visibleCount),
     [posts, visibleCount]
   );
   useEffect(() => {
