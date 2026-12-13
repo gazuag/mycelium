@@ -311,6 +311,66 @@ describe('BrowserLibp2pTransport', () => {
     await transport.stop();
   });
 
+  it('restores relay reservations after disconnect while running without discovery', async () => {
+    const identity = await makeIdentity();
+    const relayPeerId = peerIdFromPrivateKey(await generateKeyPair('Ed25519')).toString();
+    const relayMultiaddr = `/dns4/relay.example.net/tcp/443/tls/ws/p2p/${relayPeerId}`;
+    let relayConnected = true;
+    let reservationActive = true;
+    let transport!: BrowserLibp2pTransport;
+    const node = fakeNode(() => {
+      const peerId = transport.localPeerId;
+      return peerId && reservationActive
+        ? [multiaddr(`${relayMultiaddr}/p2p-circuit/webrtc/p2p/${peerId}`)]
+        : [];
+    });
+    node.getConnections.mockImplementation(() => relayConnected ? [{ status: 'open' }] : []);
+    node.dial.mockImplementation(async () => {
+      relayConnected = true;
+      return {};
+    });
+    const ensureRelayReservation = vi.fn(async () => {
+      reservationActive = true;
+    });
+    const publishBinding = vi.fn(async (_socket: WebSocket, record: SignedTransportBinding) => record.binding.revision);
+    transport = new BrowserLibp2pTransport(identity, {
+      relayMultiaddr,
+      addressChangeDebounceMs: 1,
+      addressCheckIntervalMs: 100,
+      createNode: async () => node as never,
+      ensureRelayReservation,
+      publishBinding
+    });
+
+    const started = await transport.start();
+    expect(started.published).toBe(false);
+    expect(transport.getLocalBinding()?.binding.peer_id).toBe(started.peerId);
+    expect(publishBinding).not.toHaveBeenCalled();
+
+    // Peer-only mode must still run periodic relay maintenance without a socket.
+    await vi.waitFor(() => expect(ensureRelayReservation).toHaveBeenCalledOnce());
+    expect(publishBinding).not.toHaveBeenCalled();
+
+    // Simulate the relay process dropping its connection and reservation.
+    relayConnected = false;
+    reservationActive = false;
+    node.dispatchEvent(new Event('peer:disconnect'));
+
+    await vi.waitFor(() => expect(ensureRelayReservation).toHaveBeenCalledTimes(2));
+    expect(node.dial).toHaveBeenCalledTimes(2);
+    expect(reservationActive).toBe(true);
+    expect(publishBinding).not.toHaveBeenCalled();
+
+    // An open relay connection does not imply its previous reservation exists.
+    reservationActive = false;
+    node.dispatchEvent(new Event('peer:connect'));
+    await vi.waitFor(() => expect(ensureRelayReservation).toHaveBeenCalledTimes(3));
+    expect(node.dial).toHaveBeenCalledTimes(2);
+    expect(reservationActive).toBe(true);
+    expect(publishBinding).not.toHaveBeenCalled();
+    await transport.stop();
+  });
+
   it('updates the binding publication socket without restarting the peer node', async () => {
     const identity = await makeIdentity();
     const relayPeerId = peerIdFromPrivateKey(await generateKeyPair('Ed25519')).toString();

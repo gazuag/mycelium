@@ -321,6 +321,9 @@ export class BrowserLibp2pTransport {
       }
       await this.createOrRefreshLocalBinding(fingerprint, peerId, address);
       this.attachAddressChangeListeners(node);
+      // Relay reservations are runtime state, not discovery state. Keep them
+      // healthy even when this peer intentionally has no signalling socket.
+      this.scheduleBindingRefresh(this.addressCheckIntervalMs);
       return { peerId, published: false };
     } catch (error) {
       try {
@@ -455,9 +458,6 @@ export class BrowserLibp2pTransport {
     let retry = false;
 
     try {
-      if (!context.socket || context.socket.readyState !== 1) {
-        throw new Error('Discovery WebSocket is not open; transport binding refresh is deferred');
-      }
       if (!this.relayMultiaddr || !this.relayPeerId) {
         throw new Error('Circuit relay configuration is unavailable during binding refresh');
       }

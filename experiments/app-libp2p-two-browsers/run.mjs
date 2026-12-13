@@ -773,7 +773,9 @@ try {
       const thirdPage = await thirdContext.newPage()
       thirdPage.on('console', message => { if (message.type() === 'error') console.error('[browser-c console]', message.text()) })
       thirdPage.on('pageerror', error => console.error('[browser-c page]', error.message))
-      await thirdPage.goto('http://127.0.0.1:' + webPort + '/', { waitUntil: 'domcontentloaded' })
+      // Exercise the same explicit peer-only startup mode users use. The
+      // signed HTTPS bootstrap endpoint remains configured independently.
+      await thirdPage.goto('http://127.0.0.1:' + webPort + '/?discovery=false', { waitUntil: 'domcontentloaded' })
       const peerC = await waitForAppOffline(thirdPage, 'browser-c')
       if (peerC === peerA || peerC === peerB) throw new Error('New browser unexpectedly reused an existing Mycelium identity')
       await thirdPage.waitForFunction(() => {
@@ -836,6 +838,64 @@ try {
         discoveryServerConnected: false
       }
       console.log('PASS: new browser fetched Browser A from the HTTPS signed-binding source, joined with discovery offline, and discovered Browser B content via P2P FIND')
+
+      bootstrapSource.setRecords([])
+      const closed = await pages[0].page.evaluate(peerId => window.__MYCELIUM_E2E__.disconnectPeer(peerId), peerC)
+      if (!closed) throw new Error('Could not close the remote peer\'s libp2p application session for offline recovery')
+      await Promise.all([
+        thirdPage.waitForFunction(peerId =>
+          !window.__MYCELIUM_E2E__.state().connectedPeers.includes(peerId),
+        peerA, { timeout: 15_000 }),
+        pages[0].page.waitForFunction(peerId =>
+          !window.__MYCELIUM_E2E__.state().connectedPeers.includes(peerId),
+        peerC, { timeout: 15_000 })
+      ])
+      await thirdPage.waitForFunction(peerId => {
+        const state = window.__MYCELIUM_E2E__.state()
+        const cachedSummary = state.logs
+          .filter(line => line.includes('Bootstrap summary: endpoints='))
+          .some(line => line.includes('fetched=0') && /cached=[1-9]/.test(line))
+        return state.bootstrapCandidateIds.includes(peerId) && cachedSummary
+      }, peerA, { timeout: 30_000 })
+      const cachedBootstrapState = await thirdPage.evaluate(() => window.__MYCELIUM_E2E__.state())
+      const cachedBootstrapSummary = cachedBootstrapState.logs
+        .filter(line => line.includes('Bootstrap summary: endpoints='))
+        .find(line => line.includes('fetched=0') && /cached=[1-9]/.test(line))
+      if (!cachedBootstrapState.bootstrapCandidateIds.includes(peerA) || !cachedBootstrapSummary) {
+        throw new Error('The disconnected peer was not recovered from its locally cached signed binding')
+      }
+      await Promise.all([
+        thirdPage.waitForFunction(peerId =>
+          window.__MYCELIUM_E2E__.state().connectedPeers.includes(peerId),
+        peerA, { timeout: 45_000 }),
+        pages[0].page.waitForFunction(peerId =>
+          window.__MYCELIUM_E2E__.state().connectedPeers.includes(peerId),
+        peerC, { timeout: 45_000 })
+      ])
+      const offlineReconnectContent = 'P2P reconnect from cached signed binding while discovery remains offline'
+      const offlineReconnectObjectId = await thirdPage.evaluate(value =>
+        window.__MYCELIUM_E2E__.createLocalTestPost(value), offlineReconnectContent)
+      await thirdPage.evaluate(({ objectId, peerId }) =>
+        window.__MYCELIUM_E2E__.sendObject(objectId, peerId),
+      { objectId: offlineReconnectObjectId, peerId: peerA })
+      await pages[0].page.waitForFunction(async value =>
+        (await window.__MYCELIUM_E2E__.objectIdForPost(value)) !== null,
+      offlineReconnectContent, { timeout: 20_000 })
+      const offlineReconnectFind = await pages[0].page.evaluate(({ objectId, peerId }) =>
+        window.__MYCELIUM_E2E__.findObject(objectId, peerId),
+      { objectId: offlineReconnectObjectId, peerId: peerC })
+      if (!offlineReconnectFind.found) throw new Error('FIND failed after reconnecting from a cached binding with discovery offline')
+      const offlineReconnectStates = await Promise.all([thirdPage, pages[0].page].map(page =>
+        page.evaluate(() => window.__MYCELIUM_E2E__.state())))
+      if (offlineReconnectStates.some(state => state.signallingStatus === 'connected')) {
+        throw new Error('A peer unexpectedly reconnected to discovery during cached-binding recovery')
+      }
+      Object.assign(newPeerResult, {
+        reconnectedWithDiscoveryOffline: true,
+        cachedBindingReconnectObjectId: offlineReconnectObjectId,
+        cachedBindingReconnectFind: offlineReconnectFind
+      })
+      console.log('PASS: cached signed binding restored the authenticated direct peer session and object/FIND traffic while discovery remained offline')
     }
     const outageDeadline = Date.now() + outageDurationMs
     let iteration = 0

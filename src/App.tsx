@@ -367,6 +367,8 @@ function App() {
   const browserLibp2pTransportRef = useRef<import('./p2p/browser-libp2p-transport').BrowserLibp2pTransport | null>(null);
   const bootstrapCoordinatorRef = useRef<BootstrapCoordinator | null>(null);
   const bootstrapCandidateIdsRef = useRef<string[]>([]);
+  const peerOnlyBootstrapRetryTimersRef = useRef(new Map<string, number>());
+  const peerOnlyBootstrapRetryAttemptsRef = useRef(new Map<string, number>());
   const discoveryPostIdsRef = useRef<string[]>([]);
   const externalPeerManagersRef = useRef(new WeakSet<PeerConnectionManager>());
   const libp2pPreferredPeerIdsRef = useRef(new Set<string>());
@@ -2598,6 +2600,44 @@ function App() {
     return closeAndRemovePeerManager(peerManagersRef.current, peerId, expected);
   };
 
+  const clearPeerOnlyBootstrapRetry = (peerId: string) => {
+    const timer = peerOnlyBootstrapRetryTimersRef.current.get(peerId);
+    if (timer !== undefined) window.clearTimeout(timer);
+    peerOnlyBootstrapRetryTimersRef.current.delete(peerId);
+    peerOnlyBootstrapRetryAttemptsRef.current.delete(peerId);
+  };
+
+  const schedulePeerOnlyBootstrapRetry = (peerId: string) => {
+    if (serverUseModeRef.current !== 'peer-only'
+      || !bootstrapCoordinatorRef.current
+      || !bootstrapCandidateIdsRef.current.includes(peerId)
+      || peerOnlyBootstrapRetryTimersRef.current.has(peerId)
+      || peerManagersRef.current[peerId]?.isDataChannelOpen()) return;
+
+    const attempt = peerOnlyBootstrapRetryAttemptsRef.current.get(peerId) ?? 0;
+    const delayMs = Math.min(5 * 60_000, 5_000 * (2 ** Math.min(attempt, 6)));
+    peerOnlyBootstrapRetryAttemptsRef.current.set(peerId, attempt + 1);
+    addLog(`Peer-only bootstrap peer ${peerId} disconnected; retrying in ${Math.round(delayMs / 1000)}s (attempt ${attempt + 1})`);
+
+    const timer = window.setTimeout(() => {
+      peerOnlyBootstrapRetryTimersRef.current.delete(peerId);
+      if (serverUseModeRef.current !== 'peer-only'
+        || peerManagersRef.current[peerId]?.isDataChannelOpen()
+        || objectTransportRef.current?.connectedPeers().includes(peerId)) return;
+      const coordinator = bootstrapCoordinatorRef.current;
+      if (!coordinator) return;
+      void coordinator.refresh().then(() => {
+        if (!objectTransportRef.current?.connectedPeers().includes(peerId)) {
+          schedulePeerOnlyBootstrapRetry(peerId);
+        }
+      }).catch((error: unknown) => {
+        addLog(`Peer-only bootstrap retry failed for ${peerId}: ${error instanceof Error ? error.message : String(error)}`);
+        schedulePeerOnlyBootstrapRetry(peerId);
+      });
+    }, delayMs);
+    peerOnlyBootstrapRetryTimersRef.current.set(peerId, timer);
+  };
+
   const refreshConnectedPeerProfiles = async () => {
     const connectedPeers = objectTransportRef.current?.connectedPeers() ?? [];
     await Promise.all(connectedPeers.map(async (peerId) => {
@@ -3255,6 +3295,7 @@ function App() {
             .catch((error: unknown) => addLog(`Failed to record connection to ${peer}: ${error instanceof Error ? error.message : String(error)}`));
         }
         settlePeerRecoveryAttempt(peer, true);
+        clearPeerOnlyBootstrapRetry(peer);
         const connectedManager = peerManagersRef.current[peer];
         if (connectedManager && !isUnlistedExternalPeerSession(
           connectedManager,
@@ -3322,6 +3363,7 @@ function App() {
         }
         updateContactState(peer, { connected: false, lastConnectionStatus: 'disconnected' });
         peerRecoveryRef.current?.notifyConnectivityChanged();
+        schedulePeerOnlyBootstrapRetry(peer);
       },
       (peer: string, event: string) => {
         if (!isCurrentManager(peer)) return;
@@ -4071,6 +4113,9 @@ function App() {
       bootstrapCoordinator = null;
       if (browserLibp2pTransportRef.current === stoppingTransport) browserLibp2pTransportRef.current = null;
       if (bootstrapCoordinatorRef.current === stoppingCoordinator) bootstrapCoordinatorRef.current = null;
+      for (const timer of peerOnlyBootstrapRetryTimersRef.current.values()) window.clearTimeout(timer);
+      peerOnlyBootstrapRetryTimersRef.current.clear();
+      peerOnlyBootstrapRetryAttemptsRef.current.clear();
       stoppingCoordinator?.stop();
       const pendingStop = (async () => {
         try {
