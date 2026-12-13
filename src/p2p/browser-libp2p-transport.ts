@@ -36,7 +36,36 @@ interface BrowserLibp2pTransportOptions {
   bindingRetryIntervalMs?: number;
   addressChangeDebounceMs?: number;
   createNode?: (privateKey: Awaited<ReturnType<typeof generateKeyPair>>) => Promise<BrowserLibp2pNode>;
+  ensureRelayReservation?: (
+    node: BrowserLibp2pNode,
+    relayPeerId: ReturnType<typeof peerIdFromString>
+  ) => Promise<void>;
   publishBinding?: (socket: WebSocket, record: SignedTransportBinding) => Promise<number>;
+}
+
+interface CircuitRelayTransportHandle {
+  reservationStore: {
+    addRelay(
+      peerId: ReturnType<typeof peerIdFromString>,
+      type: 'configured'
+    ): Promise<unknown>;
+  };
+}
+
+const circuitRelayTransports = new WeakMap<object, CircuitRelayTransportHandle>();
+
+async function ensureConfiguredRelayReservation(
+  node: BrowserLibp2pNode,
+  relayPeerId: ReturnType<typeof peerIdFromString>
+): Promise<void> {
+  const relayTransport = circuitRelayTransports.get(node);
+  if (!relayTransport) return;
+
+  // A relay reservation belongs to the underlying connection. After a relay
+  // process restart the connection may be open again while its old reservation
+  // has been removed. addRelay() is idempotent for a live reservation and
+  // recreates it when the old connection/reservation is stale.
+  await relayTransport.reservationStore.addRelay(relayPeerId, 'configured');
 }
 
 function openTransportKeyDatabase(): Promise<IDBDatabase> {
@@ -163,14 +192,27 @@ async function createBrowserLibp2pNode(privateKey: Awaited<ReturnType<typeof gen
     import('@libp2p/yamux'),
     import('libp2p')
   ]);
-  return createLibp2p({
+  const relayTransportFactory = circuitRelayTransport();
+  let relayTransport: CircuitRelayTransportHandle | null = null;
+  const node = await createLibp2p({
     privateKey,
     addresses: { listen: ['/p2p-circuit', '/webrtc'] },
-    transports: [webSockets(), webRTC(), webRTCDirect(), circuitRelayTransport()],
+    transports: [
+      webSockets(),
+      webRTC(),
+      webRTCDirect(),
+      (components) => {
+        const transport = relayTransportFactory(components);
+        relayTransport = transport as unknown as CircuitRelayTransportHandle;
+        return transport;
+      }
+    ],
     connectionEncrypters: [noise()],
     streamMuxers: [yamux()],
     services: { identify: identify() }
   });
+  if (relayTransport) circuitRelayTransports.set(node, relayTransport);
+  return node;
 }
 
 function getRoutableWebRtcAddress(node: BrowserLibp2pNode, peerId: string): string | undefined {
@@ -216,6 +258,7 @@ export class BrowserLibp2pTransport {
   private readonly bindingRefreshBeforeExpiryMs: number;
   private readonly bindingRetryIntervalMs: number;
   private readonly addressChangeDebounceMs: number;
+  private readonly ensureRelayReservation: NonNullable<BrowserLibp2pTransportOptions['ensureRelayReservation']>;
   private bindingRefreshTimer: ReturnType<typeof setTimeout> | null = null;
   private bindingRefreshContext: { socket?: WebSocket; fingerprint: string; peerId: string } | null = null;
   private addressChangeListener: EventListener | null = null;
@@ -238,6 +281,7 @@ export class BrowserLibp2pTransport {
     this.bindingRefreshBeforeExpiryMs = options.bindingRefreshBeforeExpiryMs ?? 12 * 60 * 60 * 1000;
     this.bindingRetryIntervalMs = options.bindingRetryIntervalMs ?? 60 * 1000;
     this.addressChangeDebounceMs = options.addressChangeDebounceMs ?? 250;
+    this.ensureRelayReservation = options.ensureRelayReservation ?? ensureConfiguredRelayReservation;
   }
 
   async start(socket?: WebSocket): Promise<{ peerId: string; published: boolean }> {
@@ -423,6 +467,7 @@ export class BrowserLibp2pTransport {
       if (!relayConnections.some((connection) => connection.status === 'open')) {
         await node.dial(relay.address, { signal: AbortSignal.timeout(RELAY_DIAL_TIMEOUT_MS) });
       }
+      await this.ensureRelayReservation(node, this.relayPeerId);
       const address = await waitForRoutableWebRtcAddress(
         node,
         context.peerId,
@@ -576,6 +621,7 @@ export class BrowserLibp2pTransport {
       if (!relayConnections.some((connection) => connection.status === 'open')) {
         await this.node.dial(relay.address, { signal: AbortSignal.timeout(RELAY_DIAL_TIMEOUT_MS) });
       }
+      await this.ensureRelayReservation(this.node, this.relayPeerId);
       const address = await waitForRoutableWebRtcAddress(this.node, context.peerId, this.addressWaitTimeoutMs);
       if (this.stopped) return false;
       await this.publishAddressBinding(socket, context.fingerprint, context.peerId, address);
