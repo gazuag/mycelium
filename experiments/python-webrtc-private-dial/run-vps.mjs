@@ -207,7 +207,7 @@ async function startRemotePeer(temp, signalUrl) {
     `rm -f ${shellQuote(remoteFifo)} ${shellQuote(remoteLog)}`,
     `mkfifo ${shellQuote(remoteFifo)}`,
     `: > ${shellQuote(remoteLog)}`,
-    `( exec 3<>${shellQuote(remoteFifo)}; nohup env PYTHONPATH=${shellQuote(remoteApp + '/mycelium-peer')} PYTHONUNBUFFERED=1 MYCELIUM_NETWORK_NAMESPACE=${shellQuote(namespace)} MYCELIUM_PRIVATE_DIAL_LISTEN_HOST=0.0.0.0 MYCELIUM_PRIVATE_DIAL_LISTEN_PORT=${udpPort} MYCELIUM_PRIVATE_DIAL_ADVERTISE_IP=${shellQuote(vpsIp)} ${shellQuote(remotePython)} ${shellQuote(remoteScript)} ${shellQuote(signalUrl)} ${shellQuote(remoteData)} < ${shellQuote(remoteFifo)} >> ${shellQuote(remoteLog)} 2>&1 & echo $!; exec 3>&- )`
+    `( exec 3<>${shellQuote(remoteFifo)}; nohup env PYTHONPATH=${shellQuote(remoteApp + '/mycelium-peer')} PYTHONUNBUFFERED=1 MYCELIUM_NETWORK_NAMESPACE=${shellQuote(namespace)} MYCELIUM_LIBP2P_RELAY_MULTIADDR=${shellQuote(relayMultiaddr)} MYCELIUM_PRIVATE_DIAL_LISTEN_HOST=0.0.0.0 MYCELIUM_PRIVATE_DIAL_LISTEN_PORT=${udpPort} MYCELIUM_PRIVATE_DIAL_ADVERTISE_IP=${shellQuote(vpsIp)} ${shellQuote(remotePython)} ${shellQuote(remoteScript)} ${shellQuote(signalUrl)} ${shellQuote(remoteData)} < ${shellQuote(remoteFifo)} >> ${shellQuote(remoteLog)} 2>&1 & echo $!; exec 3>&- )`
   ].join(' && ')
   const started = remote(start)
   remotePid = started.stdout.trim().split(/\s+/).at(-1)

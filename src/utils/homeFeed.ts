@@ -1,5 +1,14 @@
-import type { LocalPostView, RecommendationSummary } from '../object-layer';
+import { selectFollowedPosts, type LocalPostView, type RecommendationSummary } from '../object-layer';
 import type { HomeFeedInjection } from './homeFeedInjection';
+
+
+export function selectHomeFeedBaselinePosts(
+  posts: readonly LocalPostView[],
+  followedAuthorKeys: ReadonlySet<string>,
+  ownAuthorKeys: ReadonlySet<string>
+): LocalPostView[] {
+  return selectFollowedPosts(posts, new Set([...followedAuthorKeys, ...ownAuthorKeys]));
+}
 
 export interface HomeFeedPost extends LocalPostView {
   homeFeedSource?: 'followed' | 'recommendation' | 'discovery';

@@ -264,7 +264,7 @@ describe('BrowserLibp2pPeerSessionAdapter', () => {
     expect((fixture.node.dial as any).mock.calls[0][0].toString()).toBe(fixture.address);
     expect(fixture.connection.newStream).toHaveBeenCalledWith(
       '/mycelium/peer-session/1.0.0',
-      expect.objectContaining({ runOnLimitedConnection: false })
+      expect.objectContaining({ runOnLimitedConnection: true })
     );
     expect(manager.attachExternalDataChannel).toHaveBeenCalledWith(fixture.fingerprint, channel);
     expect(channel.readyState).toBe('open');
@@ -454,21 +454,44 @@ describe('BrowserLibp2pPeerSessionAdapter', () => {
     await adapter.stop();
   });
 
-  it('rejects relay-only or limited connections before opening an application stream', async () => {
+  it('opens an authenticated application stream over the configured limited circuit relay', async () => {
     const fixture = await createFixture();
     (fixture.connection as any).direct = false;
+    (fixture.connection as any).limits = { bytes: 1024 };
+    (fixture.connection as any).remoteAddr = multiaddr(fixture.address);
+    const adapter = createAdapter(fixture);
+    await adapter.start(() => {});
+
+    const manager = {
+      attachExternalDataChannel(_fingerprint: string, channel: { activate?: () => void }) {
+        channel.activate?.();
+      }
+    } as unknown as PeerConnectionManager;
+    const channel = await adapter.connect(fixture.record, fixture.fingerprint, manager);
+
+    expect(fixture.connection.newStream).toHaveBeenCalledWith(
+      '/mycelium/peer-session/1.0.0',
+      expect.objectContaining({ runOnLimitedConnection: true })
+    );
+    expect(channel.readyState).toBe('open');
+    expect(adapter.activeSessionCount).toBe(1);
+    await adapter.stop();
+  });
+
+  it('rejects limited connections that do not use the configured relay', async () => {
+    const fixture = await createFixture();
+    (fixture.connection as any).direct = false;
+    (fixture.connection as any).limits = { bytes: 1024 };
     (fixture.connection as any).remoteAddr = multiaddr(
-      '/dns4/relay.example.test/tcp/9443/tls/ws/p2p-circuit/p2p/' + fixture.remotePeerId
+      '/dns4/other-relay.example.test/tcp/9443/tls/ws/p2p-circuit/p2p/' + fixture.remotePeerId
     );
     const adapter = createAdapter(fixture);
     await adapter.start(() => {});
 
     await expect(adapter.connect(fixture.record, fixture.fingerprint, {
       attachExternalDataChannel() {}
-    } as unknown as PeerConnectionManager)).rejects.toThrow(/unlimited direct connection/);
-
+    } as unknown as PeerConnectionManager)).rejects.toThrow(/configured authenticated circuit relay/);
     expect(fixture.connection.newStream).not.toHaveBeenCalled();
-    expect(fixture.connection.close).toHaveBeenCalledOnce();
     await adapter.stop();
   });
 
@@ -517,17 +540,20 @@ describe('BrowserLibp2pPeerSessionAdapter', () => {
     expect(adapter.activeSessionCount).toBe(0);
   });
 
-  it('rejects inbound relayed connections', async () => {
+  it('accepts inbound sessions over the configured authenticated circuit relay', async () => {
     const fixture = await createFixture();
     (fixture.connection as any).direct = false;
+    (fixture.connection as any).limits = { bytes: 1024 };
+    (fixture.connection as any).remoteAddr = multiaddr(fixture.address);
     const adapter = createAdapter(fixture);
-    const incoming = vi.fn();
+    const incoming = vi.fn(async (_peerId: string, channel: { activate: () => void }) => channel.activate());
     await adapter.start(incoming);
 
-    await fixture.getIncomingHandler()!(fixture.stream as unknown as Stream, fixture.connection);
-    expect(incoming).not.toHaveBeenCalled();
-    expect(fixture.stream.abort).toHaveBeenCalledOnce();
-    expect(fixture.connection.close).toHaveBeenCalledOnce();
+    const incomingPromise = fixture.getIncomingHandler()!(fixture.stream as unknown as Stream, fixture.connection);
+    fixture.sendRemoteHandshake();
+    await incomingPromise;
+    expect(incoming).toHaveBeenCalledOnce();
+    expect(adapter.activeSessionCount).toBe(1);
     await adapter.stop();
   });
 });

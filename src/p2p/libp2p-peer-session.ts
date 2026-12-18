@@ -39,20 +39,24 @@ export type IncomingLibp2pPeerSessionHandler = (
   remoteBinding: SignedTransportBinding
 ) => void | Promise<void>;
 
-function assertDirectWebRtcConnection(connection: Connection, expectedPeerId?: string): string {
+function assertDirectWebRtcConnection(connection: Connection, expectedPeerId?: string, relayMultiaddr?: string): string {
   const remotePeerId = connection.remotePeer.toString();
   const remoteAddress = connection.remoteAddr.toString();
 
   if (expectedPeerId && remotePeerId !== expectedPeerId) {
     throw new Error('Libp2p connection authenticated an unexpected transport Peer ID');
   }
-  if (connection.direct !== true || connection.limits != null) {
-    throw new Error('Mycelium peer sessions require an unlimited direct connection');
-  }
-  // libp2p may retain the circuit-relay signaling prefix after a direct WebRTC upgrade.
-  // `direct` and the absence of relay limits classify the actual connection path.
-  if (!remoteAddress.includes('/webrtc/p2p/') && !remoteAddress.includes('/webrtc-direct/')) {
-    throw new Error('Mycelium peer sessions require a WebRTC or WebRTC Direct transport connection');
+  const isDirectWebRtc = connection.direct === true
+    && connection.limits == null
+    && (remoteAddress.includes('/webrtc/p2p/') || remoteAddress.includes('/webrtc-direct/'));
+  const configuredRelayPrefix = relayMultiaddr
+    ? parseSecureRelayAddress(relayMultiaddr).address.toString() + '/p2p-circuit'
+    : undefined;
+  const isConfiguredRelay = connection.direct === false
+    && connection.limits != null
+    && Boolean(configuredRelayPrefix && remoteAddress.startsWith(configuredRelayPrefix));
+  if (!isDirectWebRtc && !isConfiguredRelay) {
+    throw new Error('Mycelium peer sessions require direct WebRTC or the configured authenticated circuit relay');
   }
 
   return remotePeerId;
@@ -257,7 +261,7 @@ export class BrowserLibp2pPeerSessionAdapter {
 
         let transportPeerId: string;
         try {
-          transportPeerId = assertDirectWebRtcConnection(connection);
+          transportPeerId = assertDirectWebRtcConnection(connection, undefined, this.relayMultiaddr);
         } catch (error) {
           stream.abort(error instanceof Error ? error : new Error(String(error)));
           await connection.close().catch(() => {});
@@ -292,7 +296,7 @@ export class BrowserLibp2pPeerSessionAdapter {
           channel.close();
           await connection.close().catch(() => {});
         }
-      }, { maxInboundStreams: this.maxSessions });
+      }, { maxInboundStreams: this.maxSessions, runOnLimitedConnection: true });
     } catch (error) {
       this.started = false;
       throw error;
@@ -339,10 +343,10 @@ export class BrowserLibp2pPeerSessionAdapter {
       connection = await this.node.dial(address, {
         signal: AbortSignal.timeout(this.dialTimeoutMs)
       });
-      const authenticatedPeerId = assertDirectWebRtcConnection(connection, peerId);
+      const authenticatedPeerId = assertDirectWebRtcConnection(connection, peerId, this.relayMultiaddr);
       const stream: Stream = await connection.newStream(this.protocol, {
         signal: AbortSignal.timeout(this.dialTimeoutMs),
-        runOnLimitedConnection: false
+        runOnLimitedConnection: true
       });
 
       channel = new Libp2pDataChannelAdapter(stream);

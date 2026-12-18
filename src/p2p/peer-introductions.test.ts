@@ -300,7 +300,7 @@ describe('signed peer introductions', () => {
     );
   });
 
-  it('rejects private, relay-only, and expired-lease addresses', async () => {
+  it('accepts public relay leases but rejects private and expired leases', async () => {
     const { auth, peer, local } = await makeAuth();
     const namespace = freshNamespace();
     const guard = new PeerIntroductionsGuard(() => Date.now() + 10_000);
@@ -313,9 +313,17 @@ describe('signed peer introductions', () => {
     const expiredLease = await makeBinding(namespace, 'peerExpired123', {
       leaseExpiry: Date.now() + 1000
     });
+    const relayRequest = 'b'.repeat(32);
+    const acceptedRelay = await new PeerIntroductionsGuard().acceptResponse(
+      await signedPacket(peer, local.fingerprint, 'PEER_INTRODUCTIONS_RESPONSE', responsePayload(relayRequest, [relayRecord.record])),
+      auth,
+      relayRequest,
+      namespace
+    );
+    expect(acceptedRelay).toEqual([relayRecord.record]);
+
     const invalidRecords: Array<[SignedTransportBinding, string]> = [
       [privateRecord.record, 'INVALID_RECORD'],
-      [relayRecord.record, 'INVALID_RECORD'],
       [expiredLease.record, 'EXPIRED_ADDRESS_LEASE']
     ];
     for (const [index, [record, errorCode]] of invalidRecords.entries()) {
@@ -451,7 +459,7 @@ describe('signed peer introductions', () => {
     await Promise.all(calls.slice(0, 2));
   });
 
-  it('selects only bounded source-published direct records and only initial contacts may be queried', async () => {
+  it('selects only bounded source-published routable records and only initial contacts may be queried', async () => {
     const namespace = freshNamespace();
     const records = await Promise.all(Array.from({ length: 9 }, (_, index) => (
       makeBinding(namespace, `peerShare${index}`)

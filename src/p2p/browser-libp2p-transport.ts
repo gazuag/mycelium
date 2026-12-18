@@ -639,4 +639,9 @@ export class BrowserLibp2pTransport {
   getRelayMultiaddr(): string | null {
     return this.relayMultiaddr ?? null;
   }
+
+  isRelayConnected(): boolean {
+    if (!this.node || !this.relayPeerId) return false;
+    return this.node.getConnections(this.relayPeerId).some((connection) => connection.status === 'open');
+  }
 }

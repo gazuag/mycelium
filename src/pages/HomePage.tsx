@@ -132,8 +132,13 @@ export function HomePage({
   };
 
   const visiblePosts = useMemo(
-    () => sortHomeFeedPosts(posts).slice(0, visibleCount),
-    [posts, visibleCount]
+    () => sortHomeFeedPosts(posts.map((post) => {
+      const isOwnPost = post.authorFingerprint === myPeerId || post.object.author === myPublicKey;
+      return isOwnPost && post.homeFeedSource === 'discovery'
+        ? { ...post, homeFeedSource: 'followed' as const }
+        : post;
+    })).slice(0, visibleCount),
+    [posts, visibleCount, myPeerId, myPublicKey]
   );
   useEffect(() => {
     const firstPost = visiblePosts[0];
@@ -300,7 +305,7 @@ export function HomePage({
                 }}
                 isLiked={recommendationSummary?.recommended_by_me ?? false}
                 recommendationLabel={recommendationLabel}
-                discoveryLabel={post.homeFeedSource === 'discovery' ? 'You might like this' : undefined}
+                discoveryLabel={post.homeFeedSource === 'discovery' && !isOwnPost ? 'You might like this' : undefined}
                 feedSource={post.homeFeedSource}
                 isOwnPost={isOwnPost}
                 replyComposer={isReplying ? (

@@ -49,6 +49,7 @@ import {
 import { PeerConnectionObjectTransport } from './p2p/object-transport';
 import {
   canExchangePeerProfileData as canExchangePeerProfileDataForSession,
+  canExchangePublicIdentityProfile as canExchangePublicIdentityProfileForSession,
   getPeerProfileSendMode,
   isUnlistedExternalPeerSession
 } from './p2p/peer-profile-privacy';
@@ -152,7 +153,7 @@ import { createLocalIdentityRecord, loadOrCreateLocalIdentity } from './identity
 import { parsePeerId } from './utils/peerId';
 import { parseAddPeerInvitePath } from './utils/addPeerInvite';
 import { buildLocalDirectReplyCounts } from './utils/localReplyCounts';
-import { composeHomeFeed, countRecentFollowedPosts, diversifyHomeFeedPosts } from './utils/homeFeed';
+import { composeHomeFeed, countRecentFollowedPosts, diversifyHomeFeedPosts, selectHomeFeedBaselinePosts } from './utils/homeFeed';
 import { combinePeerPopularityScores, estimateLocalPeerPopularity } from './p2p/peer-popularity';
 import { mentionsPresentInText } from './utils/postMentions';
 import { MAX_POST_CONTENT_LENGTH } from './object-layer/post-state';
@@ -459,6 +460,7 @@ function App() {
   const signallingStatusRef = useRef(signallingStatus);
   signallingStatusRef.current = signallingStatus;
   const [connectedPeerIds, setConnectedPeerIds] = useState<string[]>([]);
+  const [relayConnected, setRelayConnected] = useState(false);
   const [signallingReconnectTick, setSignallingReconnectTick] = useState(0);
   const [remoteId, setRemoteId] = useState('');
   const [logs, setLogs] = useState<LogEntry[]>([]);
@@ -1055,6 +1057,7 @@ function App() {
           ? previous
           : next
       ));
+      setRelayConnected(browserLibp2pTransportRef.current?.isRelayConnected() ?? false);
     };
     refreshConnectedPeers();
     const timer = window.setInterval(refreshConnectedPeers, 1000);
@@ -2209,6 +2212,22 @@ function App() {
     );
   };
 
+  const canExchangePublicIdentityProfileForManager = (peerId: string, manager: PeerConnectionManager) => {
+    const activeManager = peerManagersRef.current[peerId];
+    const isActiveManager = activeManager !== undefined && manager === activeManager;
+    return canExchangePublicIdentityProfileForSession(
+      manager,
+      activeManager,
+      isActiveManager && activeManager.isDataChannelOpen(),
+      isActiveManager && authenticatedPeerManagersRef.current.has(activeManager)
+        && (!externalPeerManagersRef.current.has(activeManager)
+          || publicKeysMatchByteForByte(
+            authenticatedPeerPublicKeysRef.current.get(activeManager) ?? '',
+            activeManager.getExpectedRemotePublicKey() ?? ''
+          ))
+    );
+  };
+
   const peerProfileSendModeForManager = (peerId: string, manager: PeerConnectionManager) => {
     const activeManager = peerManagersRef.current[peerId];
     const isActiveManager = activeManager !== undefined && manager === activeManager;
@@ -2379,7 +2398,7 @@ function App() {
     sourceSession?: { peerId: string; manager: object }
   ) => {
     const mayUpdateContact = () => !sourceSession
-      || canPeerProfileDataForManager(sourceSession.peerId, sourceSession.manager);
+      || canExchangePublicIdentityProfileForManager(sourceSession.peerId, sourceSession.manager as PeerConnectionManager);
     if (!mayUpdateContact()) return;
     if (!(await validateIdentityObject(object))) return;
     const store = objectStoreRef.current;
@@ -2411,7 +2430,7 @@ function App() {
     manager: PeerConnectionManager,
     publicKey: string
   ) => {
-    if (!canPeerProfileDataForManager(peerId, manager)) return;
+    if (!canExchangePublicIdentityProfileForManager(peerId, manager)) return;
     const cachedContactProfile = contactsRef.current.find((contact) => contact.fingerprint === peerId)?.identityObject;
     if (cachedContactProfile
       && !isObjectExpired(cachedContactProfile)
@@ -2428,7 +2447,7 @@ function App() {
       return;
     }
 
-    if (!canPeerProfileDataForManager(peerId, manager)) return;
+    if (!canExchangePublicIdentityProfileForManager(peerId, manager)) return;
     try {
       if (await manager.requestIdentityProfile(createPacketId())) {
         addLog(`Requested signed identity profile from ${peerId}`);
@@ -2537,7 +2556,7 @@ function App() {
     manager: PeerConnectionManager,
     candidate: unknown
   ) => {
-    if (!canPeerProfileDataForManager(peerId, manager)) return;
+    if (!canExchangePublicIdentityProfileForManager(peerId, manager)) return;
     if (candidate === null) {
       addLog(`Peer ${peerId} has no signed identity profile to share`);
       return;
@@ -2668,13 +2687,19 @@ function App() {
     }
     recordAuthenticatedPeerAuthor(authenticatedPeerAuthorsRef.current, peerId, manager, metadataPublicKey);
     requestPeerIntroductionsRef.current?.(peerId, manager);
-    if (!canPeerProfileDataForManager(peerId, manager)) return;
+    if (!canExchangePublicIdentityProfileForManager(peerId, manager)) return;
     if (!onlinePeerDiscoveryStartedRef.current.has(manager)) {
       onlinePeerDiscoveryStartedRef.current.add(manager);
       void onlinePeerDiscoveryRef.current?.().catch((error: unknown) => {
         addLog(`Connected-peer FIND discovery failed: ${error instanceof Error ? error.message : String(error)}`);
       });
+      if (metadataPublicKey) {
+        void requestIdentityProfileIfMissing(peerId, manager, metadataPublicKey)
+          .catch((error: unknown) => addLog(`Failed to request signed identity profile from ${peerId}: ${error instanceof Error ? error.message : String(error)}`));
+      }
+      void syncFeedPeer(peerId);
     }
+    if (!canPeerProfileDataForManager(peerId, manager)) return;
 
     const binding = metadata.encryptionKeyBinding;
     const verifiedEncryptionPublicKey = binding
@@ -2720,10 +2745,6 @@ function App() {
         contactsRef.current = next;
         return next;
       });
-    }
-    if (metadataPublicKey) {
-      void requestIdentityProfileIfMissing(peerId, manager, metadataPublicKey)
-        .catch((error: unknown) => addLog(`Failed to check signed identity profile for ${peerId}: ${error instanceof Error ? error.message : String(error)}`));
     }
     addLog(`Received authenticated profile metadata revision ${result.highestSequence} from ${peerId}`);
   };
@@ -3389,10 +3410,10 @@ function App() {
         const localIdentity = identityRef.current;
         const currentManager = peerManagersRef.current[peer];
         if (!store || !localIdentity || currentManager !== manager
-          || !canPeerProfileDataForManager(peer, manager)) return;
+          || !canExchangePublicIdentityProfileForManager(peer, manager)) return;
         void getLatestIdentityObject(store, localIdentity.publicKey)
           .then((profile) => {
-            if (!canPeerProfileDataForManager(peer, manager)) return false;
+            if (!canExchangePublicIdentityProfileForManager(peer, manager)) return false;
             return manager.sendIdentityProfileResponse(requestId, profile).then(() => true);
           })
           .then((sent) => {
@@ -3523,10 +3544,6 @@ function App() {
         addLog(`${sourceLabel} dialing stopped: preferred connection target reached`);
         break;
       }
-      if (!socket || socket.readyState !== WebSocket.OPEN) {
-        addLog(`${sourceLabel} dial skipped for ${peerId}: signalling=closed`);
-        continue;
-      }
 
       const prefersLibp2p = import.meta.env.VITE_LIBP2P_RUNTIME_ENABLED === 'true'
         && libp2pPreferredPeerIdsRef.current.has(peerId)
@@ -3543,6 +3560,10 @@ function App() {
           pendingLibp2pPeerIdsRef.current.add(peerId);
         }
         addLog(`${sourceLabel} delegating ${peerId} dial election to the verified libp2p transport identity`);
+        continue;
+      }
+      if (!socket || socket.readyState !== WebSocket.OPEN) {
+        addLog(`${sourceLabel} dial skipped for ${peerId}: signalling=closed and no verified libp2p binding`);
         continue;
       }
       const manager = peerManagersRef.current[peerId];
@@ -3608,11 +3629,52 @@ function App() {
       timeoutMs: 5000
     });
     const peerIds = await storeDiscoveredIdentityProfiles(store, result.objects, localIdentity.id);
+    for (const candidate of result.objects) {
+      if (candidate.object_type === IDENTITY_OBJECT_TYPE) {
+        await updateContactFromIdentityObject(candidate as IdentityObject);
+      }
+    }
     initiatePeerConnections(peerIds, 'FIND');
     return peerIds;
   };
   onlinePeerDiscoveryRef.current = async () => {
     await discoverConnectedPeerProfiles();
+  };
+
+  const findPeerIdentityProfileViaConnectedPeers = async (targetPeerId: string): Promise<boolean> => {
+    const localIdentity = identityRef.current;
+    const store = objectStoreRef.current;
+    const objectTransport = objectTransportRef.current;
+    if (!localIdentity || !store || !objectTransport
+      || objectTransport.connectedPeers().length === 0) return false;
+
+    const result = await collectFindResults({
+      transport: wrapFindTransport({
+        objectTransport,
+        signPacket: (packet) => signString(localIdentity.privateKey, canonicalize(packet))
+      }),
+      sender: localIdentity.id,
+      criteria: {
+        object_type: IDENTITY_OBJECT_TYPE,
+        author_connected: false,
+        limit: 100
+      },
+      onValidatedObject: (peerId, object) => observeValidatedObjectSupply(peerId, object, addLog, peerObservationIdentity),
+      timeoutMs: 5000
+    });
+    const matches: IdentityObject[] = [];
+    for (const candidate of result.objects) {
+      if (candidate.object_type !== IDENTITY_OBJECT_TYPE) continue;
+      if (await deriveFingerprint(candidate.author) === targetPeerId) matches.push(candidate as IdentityObject);
+    }
+    if (matches.length === 0) {
+      addLog(`Connected-peer FIND did not have a cached identity profile for ${targetPeerId}`);
+      return false;
+    }
+    await storeDiscoveredIdentityProfiles(store, matches, localIdentity.id);
+    for (const profile of matches) await updateContactFromIdentityObject(profile);
+    addLog(`Recovered signed identity profile for ${targetPeerId} through connected peers`);
+    return true;
   };
 
   const handlePeerList = async (peers: string[], initiateConnections = true) => {
@@ -4064,7 +4126,8 @@ function App() {
       expiresAt: number;
       timer: number;
     }>();
-    const requestedPeerIntroductionManagers = new WeakSet<PeerConnectionManager>();
+    const requestedPeerIntroductionManagers = new Map<PeerConnectionManager, number>();
+    let peerIntroductionRefreshTimer: number | null = null;
     let startPromise: Promise<void> | null = null;
     let refreshContacts: (() => Promise<void>) | null = null;
     let bindingPublishedLogWritten = false;
@@ -4386,6 +4449,9 @@ function App() {
               closeAndRemoveAuthenticatedPeerManager(fingerprint, manager);
             }
             if (!active || blockedPeersRef.current.has(fingerprint)) return false;
+            void findPeerIdentityProfileViaConnectedPeers(fingerprint).catch((findError: unknown) => {
+              addLog(`Connected-peer FIND profile recovery failed for ${fingerprint}: ${findError instanceof Error ? findError.message : String(findError)}`);
+            });
             libp2pFallbackPeerIdsRef.current.add(fingerprint);
             addLog(`Libp2p session to ${fingerprint} failed; falling back to WebRTC: ${error instanceof Error ? error.message : String(error)}`);
             const currentSocket = signallingSocketRef.current;
@@ -4640,7 +4706,7 @@ function App() {
             minimumSeedSequence
           });
           shareableBootstrapRecords = selectShareableBootstrapIntroductions(result, Date.now());
-          for (const record of [...result.fetched, ...result.seed]) {
+          for (const record of [...result.fetched, ...result.seed, ...result.cached]) {
             initialContactFingerprints.add(record.binding.mycelium_fingerprint);
           }
           pruneIntroducedRecords();
@@ -4713,14 +4779,16 @@ function App() {
           || peerManagersRef.current[peerId] !== manager
           || !externalPeerManagersRef.current.has(manager)
           || !authenticatedPeerManagersRef.current.has(manager)
-          || !manager.isDataChannelOpen()
-          || requestedPeerIntroductionManagers.has(manager)) return;
+          || !manager.isDataChannelOpen()) return;
+        const now = Date.now();
+        const lastRequestAt = requestedPeerIntroductionManagers.get(manager) ?? 0;
+        if (now - lastRequestAt < PEER_INTRODUCTIONS_MESSAGE_TTL_MS) return;
         const authenticatedKey = authenticatedPeerPublicKeysRef.current.get(manager);
         const expectedRemoteKey = manager.getExpectedRemotePublicKey();
         if (!authenticatedKey || !expectedRemoteKey
           || !publicKeysMatchByteForByte(authenticatedKey, expectedRemoteKey)) return;
-        if (!peerIntroductionsGuard?.tryRecordOutgoingRequest(peerId)) return;
-        requestedPeerIntroductionManagers.add(manager);
+        if (!peerIntroductionsGuard?.tryRecordOutgoingRequest(peerId, now)) return;
+        requestedPeerIntroductionManagers.set(manager, now);
         const payload = createPeerIntroductionsRequestPayload();
         const expiresAt = Date.parse(payload.expires_at);
         const timer = window.setTimeout(() => {
@@ -4730,6 +4798,7 @@ function App() {
         void manager.sendPeerIntroductionsPacket('PEER_INTRODUCTIONS_REQUEST', { ...payload })
           .catch((error: unknown) => {
             pendingPeerIntroductionRequests.delete(manager);
+            requestedPeerIntroductionManagers.delete(manager);
             window.clearTimeout(timer);
             addLog(`Peer-introduction request to ${peerId} failed: ${error instanceof Error ? error.message : String(error)}`);
           });
@@ -4762,7 +4831,12 @@ function App() {
               now + PEER_INTRODUCTIONS_MESSAGE_TTL_MS
             );
             if (responseExpiry <= now) return;
-            const records = selectShareablePeerIntroductions(shareableBootstrapRecords, now);
+            const records = selectShareablePeerIntroductions([
+              ...shareableBootstrapRecords,
+              ...introducedRecords.values()
+            ].filter((record) => record.binding.mycelium_fingerprint !== peerId
+              && record.binding.mycelium_fingerprint !== (identityRef.current?.id ?? identity.id)
+              && !blockedPeersRef.current.has(record.binding.mycelium_fingerprint)), now);
             await manager.sendPeerIntroductionsPacket('PEER_INTRODUCTIONS_RESPONSE', {
               schema_version: PEER_INTRODUCTIONS_SCHEMA_VERSION,
               request_id: request.request_id,
@@ -4815,6 +4889,17 @@ function App() {
       }
       for (const [peerId, manager] of Object.entries(peerManagersRef.current)) {
         requestPeerIntroductionsRef.current?.(peerId, manager);
+      }
+      if (peerIntroductionsEnabled) {
+        addLog('Authenticated peer introductions enabled; refreshing connected bootstrap peers every 65 seconds');
+        peerIntroductionRefreshTimer = window.setInterval(() => {
+          if (!active) return;
+          for (const [peerId, manager] of Object.entries(peerManagersRef.current)) {
+            requestPeerIntroductionsRef.current?.(peerId, manager);
+          }
+        }, 65_000);
+      } else {
+        addLog('Authenticated peer introductions disabled by VITE_BOOTSTRAP_PEER_INTRODUCTIONS_ENABLED');
       }
       libp2pRefreshBootstrapRef.current = (fingerprint) => {
         if (!active || !bootstrapRecordsByFingerprint.has(fingerprint) || !bootstrapCoordinator) return false;
@@ -4925,6 +5010,7 @@ function App() {
       clearStartupRetry();
       if (bindingRefreshInterval !== null) window.clearInterval(bindingRefreshInterval);
       if (bootstrapRefreshTimer !== null) window.clearTimeout(bootstrapRefreshTimer);
+      if (peerIntroductionRefreshTimer !== null) window.clearInterval(peerIntroductionRefreshTimer);
       bootstrapCoordinator?.stop();
       if (bootstrapCoordinatorRef.current === bootstrapCoordinator) bootstrapCoordinatorRef.current = null;
       bootstrapCandidateIdsRef.current = [];
@@ -5173,9 +5259,7 @@ function App() {
     const socket = signallingSocketRef.current;
     const manager = peerManagersRef.current[fingerprint];
     if (manager?.isDataChannelOpen()) {
-      if (socket?.readyState === WebSocket.OPEN) {
-        await sendPeerMetadata(manager, fingerprint, true);
-      }
+      await sendPeerMetadata(manager, fingerprint, true);
       void syncFeedPeer(fingerprint);
     } else if (socket?.readyState === WebSocket.OPEN) {
       requestPeerOffer(fingerprint, manager, socket);
@@ -5228,12 +5312,19 @@ function App() {
     const socket = signallingSocketRef.current;
     const manager = peerManagersRef.current[fingerprint];
     if (manager?.isDataChannelOpen()) {
-      if (socket?.readyState === WebSocket.OPEN) {
-        await sendPeerMetadata(manager, fingerprint, updated.followed);
-      }
+      await sendPeerMetadata(manager, fingerprint, updated.followed);
       if (updated.followed) void syncFeedPeer(fingerprint);
     } else if (socket?.readyState === WebSocket.OPEN) {
       requestPeerOffer(fingerprint, manager, socket);
+    } else if (updated.followed && serverUseModeRef.current === 'peer-only') {
+      pendingLibp2pPeerIdsRef.current.add(fingerprint);
+      const refreshBindings = libp2pRefreshContactsRef.current;
+      if (refreshBindings) {
+        void refreshBindings().catch((error: unknown) => {
+          addLog(`Peer-only follow binding lookup failed for ${fingerprint}: ${error instanceof Error ? error.message : String(error)}`);
+        });
+      }
+      addLog(`Following ${fingerprint}; checking cached and introduced signed transport bindings without signalling`);
     }
     addLog(`${updated.followed ? 'Following' : 'Unfollowed'} ${updated.fingerprint || updated.publicKey}`);
   }
@@ -5690,8 +5781,23 @@ function App() {
       authoredByFollowed(post) && !isHiddenPost(post) && !isBlockedPost(post)
     ).length;
     const now = homeFeedClock;
-    const baseline = selectFollowedPosts(visiblePostPool, followedAuthorKeys);
-    const followedPostsInLastHour = countRecentFollowedPosts(baseline, now);
+    const ownAuthorKeys = new Set(
+      [identity?.publicKey, identity?.id].filter((key): key is string => Boolean(key))
+    );
+    const ownAuthorMatches = visiblePostPool.filter((post) =>
+      ownAuthorKeys.has(post.authorFingerprint) || ownAuthorKeys.has(post.object.author)
+    );
+    if (visiblePostPool.length > 0) {
+      const firstPost = visiblePostPool[0];
+      addLog(`Home feed own-author check: identity=${identity?.id?.slice(0, 12) ?? 'none'} `
+        + `publicKey=${identity?.publicKey?.slice(0, 12) ?? 'none'} `
+        + `ownMatches=${ownAuthorMatches.length}/${visiblePostPool.length} `
+        + `firstAuthorFingerprint=${firstPost.authorFingerprint.slice(0, 12)} `
+        + `firstAuthorKey=${firstPost.object.author.slice(0, 12)}`);
+    }
+    const baseline = selectHomeFeedBaselinePosts(visiblePostPool, followedAuthorKeys, ownAuthorKeys);
+    const followedBaseline = selectFollowedPosts(visiblePostPool, followedAuthorKeys);
+    const followedPostsInLastHour = countRecentFollowedPosts(followedBaseline, now);
     const followedPostIds = new Set(baseline.map((post) => post.object.object_id));
     followedPostsInLastHourRef.current = followedPostsInLastHour;
     followedPostIdsRef.current = followedPostIds;
@@ -6841,9 +6947,20 @@ function App() {
     addLog(`Selected contact ${chatId}`);
     const socket = signallingSocketRef.current;
     const targetContact = knownContact;
-    if (socket && socket.readyState === WebSocket.OPEN && !targetContact?.connected) {
-      requestPeerOffer(chatId, peerManagersRef.current[chatId], socket);
-      addLog(`Opening encrypted conversation and connecting to ${chatId}`);
+    if (!targetContact?.connected) {
+      if (socket && socket.readyState === WebSocket.OPEN) {
+        requestPeerOffer(chatId, peerManagersRef.current[chatId], socket);
+        addLog(`Opening encrypted conversation and connecting to ${chatId}`);
+      } else if (serverUseModeRef.current === 'peer-only') {
+        pendingLibp2pPeerIdsRef.current.add(chatId);
+        const refreshBindings = libp2pRefreshContactsRef.current;
+        if (refreshBindings) {
+          void refreshBindings().catch((error: unknown) => {
+            addLog(`Peer-only conversation connection lookup failed for ${chatId}: ${error instanceof Error ? error.message : String(error)}`);
+          });
+        }
+        addLog(`Opening encrypted conversation; checking cached and introduced signed bindings for ${chatId} without signalling`);
+      }
     }
   }
 
@@ -7580,6 +7697,7 @@ function App() {
           connectionStatus={connectionStatus}
           signallingStatus={signallingStatus}
           connectedPeers={connectedPeersCount}
+          relayConnected={relayConnected}
           connectedPeerIds={connectedPeerIds}
           contacts={contacts}
           syncStatus={syncStatus}

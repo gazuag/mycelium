@@ -24,6 +24,16 @@ export function canExchangePeerProfileData<T extends object>(
     );
 }
 
+
+export function canExchangePublicIdentityProfile<T extends object>(
+  manager: T,
+  activeManager: T | undefined,
+  isConnected: boolean,
+  isAuthenticated: boolean
+): boolean {
+  return manager === activeManager && isConnected && isAuthenticated;
+}
+
 export type PeerProfileSendMode = 'none' | 'authentication' | 'full';
 
 export function getPeerProfileSendMode<T extends object>(

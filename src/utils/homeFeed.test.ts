@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
-import type { LocalPostView, RecommendationSummary } from '../object-layer';
-import { composeHomeFeed, countRecentFollowedPosts, diversifyHomeFeedPosts, sortHomeFeedPosts } from './homeFeed';
+import { selectFollowedPosts, type LocalPostView, type RecommendationSummary } from '../object-layer';
+import { composeHomeFeed, countRecentFollowedPosts, diversifyHomeFeedPosts, selectHomeFeedBaselinePosts, sortHomeFeedPosts } from './homeFeed';
 import {
   DEFAULT_HOME_FEED_TARGET_PER_HOUR,
   EMPTY_HOME_FEED_INJECTION_STATE,
@@ -36,6 +36,35 @@ const summary = (postId: string): RecommendationSummary => ({
   followed_recommenders: [],
   followed_recommender_count: 0,
   recommended_by_me: false
+});
+
+describe('Home feed baseline selection', () => {
+  it('includes the local author and replies to local posts without counting them as followed posts', () => {
+    const own = makePost('own-post', 'my-public-key');
+    const reply = {
+      ...makePost('reply-to-own', 'other-author'),
+      object: {
+        ...makePost('reply-to-own', 'other-author').object,
+        payload: { content: 'reply', tags: [], reply_to: 'own-post' }
+      }
+    };
+    const followed = makePost('followed-post', 'followed-key');
+    const unrelated = makePost('unrelated', 'unfollowed-key');
+    const baseline = selectHomeFeedBaselinePosts(
+      [own, reply, followed, unrelated],
+      new Set(['followed-key']),
+      new Set(['my-public-key', 'my-fingerprint'])
+    );
+
+    expect(baseline.map((post) => post.object.object_id)).toEqual([
+      'own-post', 'reply-to-own', 'followed-post'
+    ]);
+    const followedOnly = selectFollowedPosts(
+      [own, reply, followed, unrelated],
+      new Set(['followed-key'])
+    );
+    expect(countRecentFollowedPosts(followedOnly, Date.parse('2026-12-13T10:30:00.000Z'))).toBe(1);
+  });
 });
 
 describe('hourly Home feed injection', () => {

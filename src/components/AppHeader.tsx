@@ -9,6 +9,7 @@ interface AppHeaderProps {
   connectionStatus: ConnectionState;
   signallingStatus: string;
   connectedPeers: number;
+  relayConnected?: boolean;
   connectedPeerIds: string[];
   contacts: Contact[];
   syncStatus: string;
@@ -24,6 +25,7 @@ export function AppHeader({
   connectionStatus,
   signallingStatus,
   connectedPeers,
+  relayConnected = false,
   connectedPeerIds,
   contacts,
   syncStatus,
@@ -33,14 +35,24 @@ export function AppHeader({
   onHelpClick
 }: AppHeaderProps) {
   const isGood = signallingStatus === 'connected';
-  const isWarning = signallingStatus === 'connecting' || signallingStatus === 'reconnecting' || connectionStatus === 'signalling' || connectionStatus === 'connecting';
+  const hasUsablePeerConnections = connectedPeers > 0;
+  const isConnecting = signallingStatus === 'connecting'
+    || signallingStatus === 'reconnecting'
+    || connectionStatus === 'signalling'
+    || connectionStatus === 'connecting';
+  const isLimited = !isGood && (hasUsablePeerConnections || relayConnected);
+  const isWarning = isConnecting || isLimited;
   const tone = isGood ? 'good' : isWarning ? 'warn' : 'bad';
   const summary = isGood
     ? `Connected to signalling server and ${connectedPeers} peers`
-    : isWarning
-      ? 'Connecting to network'
-      : 'Disconnected. See diagnostics';
-  const statusLabel = isGood ? 'Connected' : isWarning ? 'Connecting' : 'Disconnected';
+    : isLimited
+      ? hasUsablePeerConnections
+        ? `${connectedPeers} peer data channel${connectedPeers === 1 ? '' : 's'} open; signalling and discovery are unavailable`
+        : 'Relay connection is available; no peer data channels are open yet'
+      : isConnecting
+        ? 'Connecting to network'
+        : 'Disconnected. See diagnostics';
+  const statusLabel = isGood ? 'Connected' : hasUsablePeerConnections && isLimited ? 'Peer-connected' : relayConnected && isLimited ? 'Relay-connected' : isConnecting ? 'Connecting' : 'Disconnected';
   const contactsByPeerId = new Map(contacts.map((contact) => [contact.fingerprint, contact]));
 
   return (

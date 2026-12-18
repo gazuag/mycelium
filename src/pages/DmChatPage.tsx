@@ -223,7 +223,7 @@ export function DmChatPage({
               setOfflineNote('');
             }}
             onKeyDown={handleKeyDown}
-            placeholder={noKey ? (connectionText === 'Connected' ? 'Waiting for encryption key…' : 'Connect to exchange encryption keys') : 'Message…'}
+            placeholder={noKey ? (connectionText === 'Connected' ? 'Waiting for encryption key…' : 'Waiting for peer connection…') : 'Message…'}
             autoComplete="off"
             disabled={!canSend}
             ariaLabel="Message"
@@ -247,7 +247,7 @@ export function DmChatPage({
         <p className="dm-compose-note">
           {connectionText === 'Connected'
             ? 'Connected. Waiting for this peer’s verified encryption key. Messaging will unlock automatically when it arrives.'
-            : 'Connect with this peer once to exchange encryption keys before messaging.'}
+            : 'Waiting for a peer connection to verify this contact’s encryption key. Mycelium will try automatically; messaging unlocks when the peer is reachable.'}
         </p>
       )}
       {offlineNote && <p className="dm-compose-note">{offlineNote}</p>}

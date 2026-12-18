@@ -6,14 +6,15 @@ import { AppHeader } from './AppHeader';
 
 const peerId = 'aa:bb:cc:dd:ee:ff:00:11';
 
-function renderHeader(contacts: Contact[]) {
+function renderHeader(contacts: Contact[], overrides: Partial<{ signallingStatus: string; connectedPeers: number; relayConnected: boolean; connectionStatus: 'idle' | 'signalling' | 'connecting' | 'connected' | 'disconnected' }> = {}) {
   return renderToStaticMarkup(
     <AppHeader
       collapsed={false}
       onToggleCollapse={() => {}}
-      connectionStatus="connected"
-      signallingStatus="connected"
-      connectedPeers={1}
+      connectionStatus={overrides.connectionStatus ?? "connected"}
+      signallingStatus={overrides.signallingStatus ?? "connected"}
+      connectedPeers={overrides.connectedPeers ?? 1}
+      relayConnected={overrides.relayConnected ?? false}
       connectedPeerIds={[peerId]}
       contacts={contacts}
       syncStatus="synced"
@@ -23,6 +24,31 @@ function renderHeader(contacts: Contact[]) {
     />
   );
 }
+
+describe('AppHeader network status', () => {
+  it('shows a limited peer-connected warning when signalling is disabled but data channels remain open', () => {
+    const markup = renderHeader([], { signallingStatus: 'disabled', connectedPeers: 1 });
+
+    expect(markup).toContain('network-status-panel warn');
+    expect(markup).toContain('Peer-connected');
+    expect(markup).toContain('1 peer data channel open; signalling and discovery are unavailable');
+  });
+
+  it('shows relay-connected when the configured relay is reachable but no peer data channel is open', () => {
+    const markup = renderHeader([], { signallingStatus: 'disabled', connectedPeers: 0, relayConnected: true });
+
+    expect(markup).toContain('network-status-panel warn');
+    expect(markup).toContain('Relay-connected');
+    expect(markup).toContain('Relay connection is available; no peer data channels are open yet');
+  });
+
+  it('shows disconnected when neither signalling nor peer connections are available', () => {
+    const markup = renderHeader([], { signallingStatus: 'disabled', connectedPeers: 0 });
+
+    expect(markup).toContain('network-status-panel bad');
+    expect(markup).toContain('Disconnected');
+  });
+});
 
 describe('AppHeader connected peer names', () => {
   it('uses authenticated metadata when the signed identity profile is missing', () => {

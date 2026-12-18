@@ -187,12 +187,12 @@ async function assertAuthenticatedPacket(
   if (!valid) fail('INVALID_SIGNATURE', 'Introduction packet signature verification failed');
 }
 
-function hasPublicDirectLease(record: SignedTransportBinding, now: number): boolean {
+function hasPublicRoutableLease(record: SignedTransportBinding, now: number): boolean {
   const activeLeases = record.binding.address_leases.filter((lease) => Date.parse(lease.expires_at) > now);
-  if (activeLeases.length === 0 || record.binding.address_leases.length === 0) return false;
-  return record.binding.address_leases.every((lease) => {
+  return activeLeases.some((lease) => {
     try {
-      return validateTransportAddress(lease.address, record.binding.peer_id, 'public').type === 'webrtc-direct';
+      const address = validateTransportAddress(lease.address, record.binding.peer_id, 'public');
+      return address.type === 'webrtc-direct' || address.type === 'relay-webrtc';
     } catch {
       return false;
     }
@@ -205,7 +205,7 @@ export function isShareablePeerIntroduction(
 ): boolean {
   return record.binding.revoked === false
     && Date.parse(record.binding.expires_at) > now
-    && hasPublicDirectLease(record, now);
+    && hasPublicRoutableLease(record, now);
 }
 
 export function selectShareablePeerIntroductions(
@@ -320,7 +320,7 @@ export class PeerIntroductionsGuard {
         if (record.binding.revoked
           || record.binding.transport_key_type !== 'libp2p-ed25519'
           || !isShareablePeerIntroduction(record, now)) {
-          fail('INVALID_RECORD', 'Introduced binding must have an active public WebRTC Direct lease');
+          fail('INVALID_RECORD', 'Introduced binding must have an active public WebRTC Direct or relay lease');
         }
         const scope = `${record.binding.mycelium_fingerprint}\0${record.binding.peer_id}`;
         if (duplicateSubjects.has(scope)) fail('DUPLICATE_RECORD', 'Response contains duplicate subject transport records');

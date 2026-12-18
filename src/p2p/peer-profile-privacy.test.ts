@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
   canExchangePeerProfileData,
+  canExchangePublicIdentityProfile,
   getPeerProfileSendMode,
   isUnlistedExternalPeerSession
 } from './peer-profile-privacy';
@@ -21,6 +22,16 @@ describe('peer profile privacy policy', () => {
     expect(isUnlistedExternalPeerSession(staleManager, activeManager, true, false)).toBe(false);
     expect(canExchangePeerProfileData(staleManager, activeManager, true, true, false)).toBe(false);
     expect(canExchangePeerProfileData(activeManager, activeManager, false, true, false)).toBe(true);
+  });
+
+  it('allows only an authenticated active session to exchange its public signed identity profile', () => {
+    const manager = {};
+    const replacedManager = {};
+
+    expect(canExchangePublicIdentityProfile(manager, manager, true, true)).toBe(true);
+    expect(canExchangePublicIdentityProfile(manager, manager, true, false)).toBe(false);
+    expect(canExchangePublicIdentityProfile(manager, manager, false, true)).toBe(false);
+    expect(canExchangePublicIdentityProfile(replacedManager, manager, true, true)).toBe(false);
   });
 
   it('selects minimal authentication only for connected active unlisted external sessions', () => {
